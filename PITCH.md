@@ -32,7 +32,7 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
 - Automatische Aktualisierung: 60 s bei offenem Fenster, sonst 5 min je Abo; Codex zusätzlich
   live aus den Sitzungsprotokollen
 - Cache je Abo in `~/.cache/claude-limits-tray/usage.json` — Werte sind nach Neustart sofort da
-- Fehlerbehandlung: 401/403 (Token abgelaufen/ungültig), 429 (Backoff), Netzwerk- und Serverfehler
+- Fehlerbehandlung: nicht angemeldet, Client fehlt, Zeitüberschreitung, Fehlermeldung des Clients
 - Einzelinstanz: ein zweiter Start öffnet nur das bestehende Fenster
 - Start/Stopp per `usage-tray start|stop|status` (kein Autostart), `--demo` und `--print`
   als Test-/Diagnosewege
@@ -52,7 +52,7 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
 |---|---:|---|
 | `~/claude-limits-tray/claude_limits_tray.py` | 927 | Tray-Item, Menü, Fenster |
 | `~/claude-limits-tray/providers.py` | 722 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache |
-| `~/claude-limits-tray/tests/` | 567 | Unit-Tests (Abruf, Token-Auswahl, Backoff, Auswahl, Icon, Timer-Takt) |
+| `~/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
 | `~/claude-limits-tray/usage-tray` | — | Befehl `start`/`stop`/`status` (findet die Instanz über D-Bus) |
 | `~/claude-limits-tray/install.sh` / `uninstall.sh` | — | Befehl `usage-tray` einrichten bzw. entfernen |
@@ -66,15 +66,14 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
 - Das Tray-Symbol wird direkt als StatusNotifierItem über D-Bus bereitgestellt
   (`org.kde.StatusNotifierItem` plus minimales `com.canonical.dbusmenu`);
   ein AppIndicator-Paket ist nicht nötig
-- Datenquelle Claude: `GET https://api.anthropic.com/api/oauth/usage` — derselbe Endpoint,
-  den `/usage` in Claude Code nutzt; OAuth-Token aus `~/.claude/.credentials.json`
-  (`claudeAiOauth`) oder `CLAUDE_CODE_OAUTH_TOKEN`; andere Tokens werden nie gesendet
-- Datenquelle Codex: `GET https://chatgpt.com/backend-api/wham/usage` (wie `/status`) mit
-  Token und Account aus `<profil>/auth.json`; Live-Werte und Aktivität aus
+- Datenquelle Claude: Control-Request `get_usage` an `claude -p --safe-mode
+  --no-session-persistence` im stream-json-Modus (wie das Agent SDK, z. B. in T3 Code)
+- Datenquelle Codex: JSON-RPC `account/rateLimits/read` an `codex app-server` mit
+  `CODEX_HOME` des Profils; Live-Werte und Aktivität aus
   `<profil>/sessions/**/rollout-*.jsonl`
 - Aktivität Claude: Sitzungen in `~/.claude/projects/` mit Claude-Modell (claude-dsh zählt nicht)
-- Tokens bleiben im Speicher, werden weder geloggt noch angezeigt; Weiterleitungen werden
-  nicht verfolgt, damit kein Token an einen anderen Host geht
+- Die App liest und sendet keine Tokens und stellt selbst keine Netzwerkanfragen;
+  Anmeldung und Token-Erneuerung bleiben bei Claude Code bzw. Codex
 - Aufbau: `providers.py` (Daten, ohne GTK) und `claude_limits_tray.py` (Oberfläche)
 - Abruf läuft in einem Hintergrund-Thread, die Oberfläche bleibt bedienbar
 - Fenster ist rahmenlos, abgerundet, öffnet neben dem Mauszeiger innerhalb der

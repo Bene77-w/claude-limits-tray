@@ -4,7 +4,7 @@ A Linux tray app for checking your Claude and ChatGPT/Codex subscription limits.
 
 ![German Abo-Limits window showing demo usage for Claude, Codex A, and Codex B](docs/screenshot.png)
 
-> **Unofficial.** This project is independent of Anthropic and OpenAI. It uses the same undocumented usage endpoints as Claude Code and Codex. Those endpoints can change at any time.
+> **Unofficial.** This project is independent of Anthropic and OpenAI. It never reads or sends your login tokens: it asks the installed Claude Code and Codex clients for their limits through their own programmatic interfaces, the same way IDE integrations do.
 
 ## Features
 
@@ -12,7 +12,7 @@ A Linux tray app for checking your Claude and ChatGPT/Codex subscription limits.
 - **Automatic subscription selection.** The icon reflects subscriptions used in the last 10 minutes. If several are active, it picks the one with the highest usage on its ring. If none are active, it shows the most recently used subscription.
 - **Usage details.** Hover over the icon for limits and reset countdowns across subscriptions. Left-click for each plan and its status, with a progress bar, percentage, and reset time for each limit. Middle-click to refresh or right-click for the menu.
 - **Multiple Codex profiles.** The app detects `~/.codex` and single-letter profiles such as `~/.codex-b` and `~/.codex-c`.
-- **Background updates.** With the window closed, the app checks activity every 10 seconds and normally refreshes each subscription from its server every 5 minutes. HTTP 429 responses trigger a gradually longer pause.
+- **Background updates.** With the window closed, the app checks activity every 10 seconds and normally refreshes each subscription every 5 minutes. After an error it waits 1 to 5 minutes before retrying.
 - **Offline display.** Last known values appear dimmed when stale and are available immediately after restarting the tray.
 
 ## Requirements
@@ -24,7 +24,7 @@ A Linux tray app for checking your Claude and ChatGPT/Codex subscription limits.
   sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 python3-dbus python3-pil libglib2.0-bin
   ```
 
-- At least one subscription login:
+- At least one subscription login, with the client on your `PATH` or in `~/.local/bin`:
   - [Claude Code](https://docs.claude.com/en/docs/claude-code) signed in to a Claude subscription with `/login`.
   - [Codex CLI](https://github.com/openai/codex) signed in with a ChatGPT account. An API key alone is insufficient.
 
@@ -61,25 +61,26 @@ To uninstall, run `./uninstall.sh` from the cloned folder. It stops the tray and
 
 ## Privacy and security
 
-| Source | Data used | Destination |
-| --- | --- | --- |
-| `~/.claude/.credentials.json` or `CLAUDE_CODE_OAUTH_TOKEN` | Claude Code OAuth access token. The file also provides the token expiry and subscription type. | `https://api.anthropic.com/api/oauth/usage` receives the access token. |
-| Codex profile’s `auth.json` | `access_token` and `account_id` | `https://chatgpt.com/backend-api/wham/usage` receives both. |
-| `~/.claude/projects/` and Codex profile `sessions/` directories | File modification times, Claude model names, and Codex usage-limit entries | Used locally. |
+| Source | How the app gets the data |
+| --- | --- |
+| Claude limits and plan | Starts `claude -p --safe-mode --no-session-persistence` in stream-json mode and sends the `get_usage` control request. Safe mode skips hooks, MCP servers, and plugins; no session file is written and no model request is made. |
+| Codex limits and plan | Starts `codex app-server` with `CODEX_HOME` set to the profile and calls `account/rateLimits/read`. |
+| `~/.claude/projects/` and Codex profile `sessions/` directories | Reads file modification times, Claude model names, and Codex usage-limit entries locally. |
+| `~/.claude/.credentials.json` and each Codex profile’s `auth.json` | Reads only the modification time, to retry soon after you sign in again. |
 
-- The app holds tokens in memory and never logs, displays, or saves them. It uses only the Claude Code login from the Claude credentials file, excluding other credentials such as MCP server tokens.
-- HTTP redirects are disabled. The app sends no telemetry and makes no requests to other servers.
-- Claude Code and Codex manage their own token renewal. The tray checks for changes to their login files.
+- The app never reads, holds, or sends login tokens and makes no network requests of its own. Each client authenticates, renews its tokens, and talks to its servers itself.
+- Each client process ends as soon as it has answered, after 30 seconds at most.
+- Claude Code shares one usage snapshot across its processes and contacts the server at most once a minute. While it can’t reach the server, it keeps returning that snapshot for up to an hour without saying how old it is, so Claude values can look current while you’re offline.
 - The local cache at `~/.cache/claude-limits-tray/usage.json` contains profile keys, plan names, update timestamps, limit identifiers and labels, usage percentages, and reset times.
 
 ## Troubleshooting
 
 | What you see | What to do |
 | --- | --- |
-| `Token abgelaufen` (token expired) | Start Claude Code or Codex again. The tray retries after the login file is updated. |
-| HTTP 403 | The login lacks access to usage data. Sign in again in Claude Code or in the affected Codex profile. |
-| HTTP 429 | The server is rate-limiting requests. The tray starts with a 3-minute backoff and doubles it on repeated responses. It also honors longer server retry intervals, up to 30 minutes. |
-| Dim tray icon | The values are stale, for example because you’re offline or a request failed. Open the window for details. |
+| `nicht angemeldet` (not signed in) | Sign in with `/login` in Claude Code or in the affected Codex profile. The tray retries after the login file is updated. |
+| `nicht gefunden` (not found) | Install the client or add its directory to `PATH`. |
+| `offline?` or `antwortet nicht` (no response) | The client can’t reach its server or didn’t answer within 30 seconds. The tray retries after a minute. |
+| Dim tray icon | The values are stale, for example because a request failed. Open the window for details. |
 | No tray icon | Check `usage-tray status` and the startup log. If the app is running, check that your panel supports StatusNotifierItems. |
 
 ## Development
@@ -90,7 +91,7 @@ python3 -m unittest discover -s tests
 
 | File | Role |
 | --- | --- |
-| `providers.py` | Fetches usage, detects activity, selects the active subscription, and manages the cache independently of GTK. |
+| `providers.py` | Queries the clients for usage, detects activity, selects the active subscription, and manages the cache independently of GTK. |
 | `claude_limits_tray.py` | Implements the D-Bus tray icon, menu, and GTK window. |
 | `usage-tray` | Starts the app and uses its D-Bus name to stop it or check its status. |
 | `install.sh` and `uninstall.sh` | Install and remove the launcher. |

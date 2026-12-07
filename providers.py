@@ -1,19 +1,21 @@
 """Datenquellen der Tray-App: Claude- und Codex-Abos.
 
 Ohne GTK/D-Bus, damit Abruf, Aktivitätserkennung und Auswahl testbar bleiben.
-Tokens werden nur im Speicher gehalten und nie ausgegeben.
+Die Limits kommen über die offiziellen Schnittstellen der Clients: Claude Code
+(`get_usage` im stream-json-Modus) und `codex app-server`
+(`account/rateLimits/read`). Die App liest und sendet selbst keine Tokens.
 """
 
 from __future__ import annotations
 
-import base64
-import http.client
 import json
 import os
 import re
+import selectors
+import shutil
+import signal
+import subprocess
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,22 +24,16 @@ HOME = Path.home()
 CLAUDE_CREDENTIALS = HOME / ".claude" / ".credentials.json"
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 CACHE_FILE = HOME / ".cache" / "claude-limits-tray" / "usage.json"
-CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-USER_AGENT = "claude-limits-tray/1.2"
+CLIENT_NAME = "claude-limits-tray"
+CLIENT_VERSION = "1.3"
+FETCH_TIMEOUT = 30.0            # Start des Clients plus Abfrage
 
 ACTIVE_SECONDS = 600            # so lange gilt ein Abo nach der letzten Nutzung als "in Benutzung"
-NETWORK_RETRY_SECONDS = 60      # offline, DNS, Timeout
-ERROR_RETRY_SECONDS = 180       # Serverfehler, kaputte Antwort
-AUTH_RETRY_SECONDS = 300        # Token fehlt/abgelaufen (Dateiänderung löst früher aus)
-RATE_LIMIT_MAX_SECONDS = 1800   # Obergrenze des Backoffs bei wiederholtem 429
+NETWORK_RETRY_SECONDS = 60      # offline oder Client antwortet nicht rechtzeitig
+ERROR_RETRY_SECONDS = 180       # Fehlermeldung des Clients, kaputte Antwort
+AUTH_RETRY_SECONDS = 300        # nicht angemeldet (Dateiänderung löst früher aus)
 TAIL_BYTES = 256 * 1024         # so viel vom Ende einer Sitzungsdatei wird gelesen
 FULL_SCAN_SECONDS = 300         # Abstand vollständiger Scans des Codex-Sitzungsarchivs
-
-CLAUDE_EXPIRED_MSG = (
-    "Token abgelaufen. Claude Code einmal starten (oder /login ausführen); "
-    "die Anzeige aktualisiert sich danach von selbst."
-)
 
 # Reihenfolge und Beschriftung der Claude-Limits
 CLAUDE_LIMIT_KEYS = [
@@ -62,30 +58,15 @@ class Limit:
 
 
 class AuthError(RuntimeError):
-    """Token fehlt, ist abgelaufen oder wird vom Server abgelehnt."""
+    """Der Client ist nicht (mehr) angemeldet."""
 
 
 class NetworkError(RuntimeError):
-    """Server nicht erreichbar (offline, DNS, Timeout)."""
+    """Der Client erreicht seinen Server nicht oder antwortet nicht rechtzeitig."""
 
 
-class RateLimitError(RuntimeError):
-    """HTTP 429 - mit Wartezeit aus dem Retry-After-Header."""
-
-    def __init__(self, message, retry_after=ERROR_RETRY_SECONDS):
-        super().__init__(message)
-        self.retry_after = retry_after
-
-
-def retry_delay(exc: Exception, streak: int = 1) -> int:
-    """Wartezeit bis zum nächsten automatischen Versuch nach einem Fehler.
-
-    `streak` zählt aufeinanderfolgende 429-Antworten. Der Server schickt oft
-    `Retry-After: 0`, sperrt aber weiter - darum verdoppelt sich die Pause.
-    """
-    if isinstance(exc, RateLimitError):
-        backoff = ERROR_RETRY_SECONDS * 2 ** (max(1, streak) - 1)
-        return min(RATE_LIMIT_MAX_SECONDS, max(exc.retry_after, backoff))
+def retry_delay(exc: Exception) -> int:
+    """Wartezeit bis zum nächsten automatischen Versuch nach einem Fehler."""
     if isinstance(exc, AuthError):
         return AUTH_RETRY_SECONDS
     if isinstance(exc, NetworkError):
@@ -136,60 +117,79 @@ def short_label(label: str) -> str:
     )
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Weiterleitungen nicht folgen: urllib gäbe den Authorization-Header
-    sonst auch an einen fremden Host weiter. Ein 3xx endet als HTTPError."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
+def _find_client(name: str) -> str:
+    """Pfad des Clients; ~/.local/bin auch dann, wenn es im PATH der Sitzung fehlt."""
+    path = os.pathsep.join(filter(None, (os.environ.get("PATH"), str(HOME / ".local" / "bin"))))
+    exe = shutil.which(name, path=path)
+    if exe is None:
+        raise RuntimeError(f"`{name}` nicht gefunden – ist der Client installiert?")
+    return exe
 
 
-def _urlopen(req, timeout):
-    return _OPENER.open(req, timeout=timeout)
+def _client_request(cmd: list[str], messages: list[dict], is_answer, label: str,
+                    timeout: float = FETCH_TIMEOUT, env: dict | None = None):
+    """Startet einen Client im JSON-Zeilen-Modus, schickt `messages` und liefert
+    die erste Antwortzeile, für die `is_answer` wahr ist.
 
-
-def _get_json(url: str, headers: dict, timeout: float, expired_msg: str, forbidden_msg: str):
-    req = urllib.request.Request(
-        url, headers={**headers, "User-Agent": USER_AGENT, "Accept": "application/json"}
-    )
+    stdin bleibt bis zur Antwort offen, weil `codex app-server` bei EOF sofort
+    endet. Nach der Antwort endet der Client selbst (EOF), sonst und bei
+    Fehlern per SIGTERM, zuletzt SIGKILL für seine ganze Prozessgruppe; er
+    läuft nie über die Abfrage hinaus.
+    """
     try:
-        with _urlopen(req, timeout) as resp:
-            body = resp.read()
-    except urllib.error.HTTPError as exc:
-        if exc.code == 401:
-            raise AuthError(expired_msg) from exc
-        if exc.code == 403:
-            raise AuthError(forbidden_msg) from exc
-        if exc.code == 429:
-            try:
-                wait = int(float((exc.headers or {}).get("retry-after") or ERROR_RETRY_SECONDS))
-            except (TypeError, ValueError):
-                wait = ERROR_RETRY_SECONDS  # z. B. Retry-After als HTTP-Datum
-            raise RateLimitError("Zu viele Anfragen (HTTP 429)", max(0, min(wait, RATE_LIMIT_MAX_SECONDS))) from exc
-        raise RuntimeError(f"Serverfehler (HTTP {exc.code})") from exc
-    except urllib.error.URLError as exc:
-        raise NetworkError(f"Keine Verbindung: {exc.reason}") from exc
-    except (OSError, http.client.HTTPException) as exc:  # Timeout, abgebrochene Antwort u. Ä.
-        raise NetworkError(f"Keine Verbindung: {type(exc).__name__}") from exc
-    try:
-        return json.loads(body.decode("utf-8"))
-    except ValueError:
-        raise RuntimeError("Antwort des Servers war kein gültiges JSON.") from None
-
-
-def _read_json(path: Path, missing_msg: str):
-    try:
-        return json.loads(path.read_text())
-    except FileNotFoundError:
-        raise AuthError(missing_msg) from None
-    except ValueError:
-        # Der Client schreibt die Datei vermutlich gerade neu
-        raise RuntimeError("Anmeldedaten gerade nicht lesbar, neuer Versuch folgt.") from None
+        proc = subprocess.Popen(
+            [_find_client(cmd[0]), *cmd[1:]],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd=HOME, env=env, start_new_session=True,
+        )
     except OSError as exc:
-        raise AuthError(f"Anmeldedaten nicht lesbar: {type(exc).__name__}") from None
+        raise RuntimeError(f"{label} ließ sich nicht starten: {type(exc).__name__}") from None
+    answered = False
+    try:
+        try:
+            proc.stdin.write(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
+            proc.stdin.flush()
+        except OSError:
+            raise RuntimeError(f"{label} wurde ohne Antwort beendet.") from None
+        deadline = time.monotonic() + timeout
+        buffer = b""
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not sel.select(remaining):
+                    raise NetworkError(f"{label} antwortet nicht (Zeitüberschreitung).")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError(f"{label} wurde ohne Antwort beendet.")
+                *lines, buffer = (buffer + chunk).split(b"\n")
+                for line in lines:
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(message, dict) and is_answer(message):
+                        answered = True
+                        return message
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        # Claude Code schreibt beim Beenden noch seinen Limit-Snapshot: nach
+        # einer Antwort Zeit lassen, einen hängenden Client sofort beenden
+        for stop in ((None,) if answered else ()) + (proc.terminate,):
+            if stop:
+                stop()
+            try:
+                proc.wait(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        proc.stdout.close()
 
 
 def _tail(path: Path, size: int = TAIL_BYTES) -> bytes:
@@ -254,8 +254,6 @@ class Account:
         self.last_update: float | None = None
         self.activity: float | None = None  # Zeitpunkt der letzten Nutzung
         self.error: str | None = None
-        self.rate_limited = False
-        self.rate_limit_streak = 0
         self.auth_failed = False
         self.cred_mtime: float | None = None
         self.retry_after = 0.0
@@ -306,8 +304,7 @@ class Account:
         self.plan = plan or self.plan
         self.last_update = now
         self.error = None
-        self.rate_limited = self.auth_failed = False
-        self.rate_limit_streak = 0
+        self.auth_failed = False
         self.retry_after = 0.0
 
     def apply_live(self, live, now: float) -> bool:
@@ -321,7 +318,7 @@ class Account:
         ts, limits, plan = live
         if now - ts > ACTIVE_SECONDS or (self.last_update is not None and ts <= self.last_update):
             return False
-        # Nur die Werte übernehmen: eine 429-Pause oder ein Auth-Fehler gilt
+        # Nur die Werte übernehmen: eine Fehlerpause oder ein Auth-Fehler gilt
         # weiter für den Abruf, die Anzeige ist aber nicht mehr veraltet.
         self.limits = limits
         self.plan = plan or self.plan
@@ -331,12 +328,10 @@ class Account:
 
     def apply_error(self, exc: Exception, now: float):
         self.error = str(exc) or type(exc).__name__
-        self.rate_limited = isinstance(exc, RateLimitError)
-        self.rate_limit_streak = self.rate_limit_streak + 1 if self.rate_limited else 0
         self.auth_failed = isinstance(exc, AuthError)
         self.cred_mtime = _mtime(self.credentials_path())
-        # Bei Fehlern (z. B. 429) nicht im Minutentakt weiter anfragen
-        self.retry_after = now + retry_delay(exc, self.rate_limit_streak)
+        # Bei Fehlern nicht im Minutentakt weiter anfragen
+        self.retry_after = now + retry_delay(exc)
 
     def refresh_due(self, now: float, interval: float) -> bool:
         if self.auth_failed and _mtime(self.credentials_path()) != self.cred_mtime:
@@ -347,36 +342,39 @@ class Account:
             return True  # Wartezeit nach dem Fehler ist abgelaufen
         return self.last_update is None or now - self.last_update >= interval
 
-    def manual_refresh_allowed(self, now: float) -> bool:
-        # Bei 429 würde jede weitere Anfrage die Sperre nur verlängern
-        return not (self.rate_limited and now < self.retry_after)
-
 
 # --- Claude ----------------------------------------------------------------
 
 
-def load_claude_auth(path: Path = CLAUDE_CREDENTIALS) -> tuple[str, str | None]:
-    """Nur der Claude-Code-Login zählt - andere Tokens (z. B. MCP) nie senden."""
-    env = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-    if env:
-        return env, None
-    data = _read_json(path, "Keine Claude-Anmeldung gefunden (~/.claude/.credentials.json fehlt).")
-    oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
-    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
-    if not isinstance(token, str) or not token:
-        raise AuthError("Kein Claude-Login gefunden. Claude Code starten und /login ausführen.")
-    expires = oauth.get("expiresAt")
-    if isinstance(expires, (int, float)) and _epoch_seconds(expires) < time.time():
-        raise AuthError(CLAUDE_EXPIRED_MSG)
-    plan = oauth.get("subscriptionType")
-    return token, plan if isinstance(plan, str) else None
+CLAUDE_COMMAND = [
+    "claude", "-p", "--safe-mode", "--no-session-persistence",
+    "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+]
+"""--safe-mode: keine Hooks, MCP-Server oder Plugins; --no-session-persistence:
+keine Sitzungsdatei, die die Aktivitätserkennung als Nutzung werten würde.
+Ohne Nutzernachricht schickt Claude Code keine Anfrage an ein Modell.
+
+Claude Code teilt einen Limit-Snapshot über alle seine Prozesse, fragt den
+Server höchstens einmal je Minute und pausiert bei 429 selbst. Offline liefert
+es den Snapshot bis zu einer Stunde weiter, ohne sein Alter anzugeben."""
+CLAUDE_USAGE_REQUEST = {
+    "type": "control_request", "request_id": "usage",
+    # ohne skip_behaviors liest Claude Code alle Transkripte der letzten 7 Tage
+    "request": {"subtype": "get_usage", "skip_behaviors": True},
+}
 
 
-def parse_claude_usage(payload) -> list[Limit]:
-    """`utilization` ist ein Prozentwert (0..100, über 100 möglich): 1.0 heißt 1 %."""
-    data = payload.get("usage", payload) if isinstance(payload, dict) else None
+def parse_claude_usage(response) -> tuple[list[Limit], str | None]:
+    """Antwort auf `get_usage`. `utilization` ist ein Prozentwert
+    (0..100, über 100 möglich): 1.0 heißt 1 %."""
+    if not isinstance(response, dict):
+        raise RuntimeError("Unerwartete Antwort von Claude Code.")
+    if response.get("rate_limits_available") is False:
+        raise AuthError("Kein Claude-Abo angemeldet. Claude Code starten und /login ausführen.")
+    data = response.get("rate_limits")
     if not isinstance(data, dict):
-        raise RuntimeError("Unerwartete Antwort vom Server.")
+        # kein Snapshot jünger als eine Stunde und der Server nicht erreichbar
+        raise NetworkError("Claude Code hat keine aktuellen Limits (offline?).")
     limits = []
     for key, label in CLAUDE_LIMIT_KEYS:
         entry = data.get(key)
@@ -389,7 +387,14 @@ def parse_claude_usage(payload) -> list[Limit]:
         limits.append(Limit(key, label, max(0.0, pct), parse_reset(entry.get("resets_at"))))
     if not limits:
         raise RuntimeError("Antwort enthielt keine Limit-Daten.")
-    return limits
+    plan = response.get("subscription_type")
+    return limits, plan if isinstance(plan, str) else None
+
+
+def _is_claude_answer(message: dict) -> bool:
+    response = message.get("response")
+    return (message.get("type") == "control_response" and isinstance(response, dict)
+            and response.get("request_id") == CLAUDE_USAGE_REQUEST["request_id"])
 
 
 _MODEL_RE = re.compile(rb'"model":\s*"([^"]+)"')
@@ -402,19 +407,18 @@ class ClaudeAccount(Account):
         self.credentials = credentials
         self._model_cache: dict[Path, tuple[float, str | None]] = {}
 
-    def fetch(self, timeout: float = 15.0):
-        token, plan = load_claude_auth(self.credentials)
-        payload = _get_json(
-            CLAUDE_USAGE_URL,
-            {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"},
-            timeout,
-            CLAUDE_EXPIRED_MSG,
-            "Zugriff verweigert (HTTP 403): Token ungültig oder ohne Berechtigung "
-            "für Nutzungsdaten. In Claude Code neu anmelden (/login).",
-        )
-        return parse_claude_usage(payload), plan
+    def fetch(self, timeout: float = FETCH_TIMEOUT):
+        # Ohne ANTHROPIC_API_KEY, sonst nutzt `claude -p` den Key statt des Abos
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        answer = _client_request(
+            CLAUDE_COMMAND, [CLAUDE_USAGE_REQUEST], _is_claude_answer, "Claude Code", timeout, env
+        )["response"]
+        if answer.get("subtype") != "success":
+            raise RuntimeError(f"Claude Code: {answer.get('error') or 'Abfrage fehlgeschlagen'}")
+        return parse_claude_usage(answer.get("response"))
 
     def credentials_path(self):
+        # Ändert sich bei /login; nur das Änderungsdatum wird gelesen
         return self.credentials
 
     def _last_model(self, path: Path, mtime: float) -> str | None:
@@ -454,59 +458,44 @@ class ClaudeAccount(Account):
 # --- Codex -----------------------------------------------------------------
 
 
-def _jwt_exp(token: str) -> float | None:
-    try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
-        return float(exp) if isinstance(exp, (int, float)) else None
-    except (IndexError, ValueError, TypeError):
-        return None
-
-
-def load_codex_auth(home: Path, expired_msg: str) -> tuple[str, str]:
-    data = _read_json(home / "auth.json", "Kein Codex-Login in diesem Profil.")
-    tokens = data.get("tokens") if isinstance(data, dict) else None
-    access = tokens.get("access_token") if isinstance(tokens, dict) else None
-    account = tokens.get("account_id") if isinstance(tokens, dict) else None
-    if not isinstance(access, str) or not access or not isinstance(account, str):
-        raise AuthError("Kein ChatGPT-Login in diesem Profil (nur API-Key?).")
-    exp = _jwt_exp(access)
-    if exp is not None and exp < time.time():
-        raise AuthError(expired_msg)
-    return access, account
-
-
-def _codex_limit(key: str, window, now: float, seconds_key: str, factor: float, reset_key: str):
+def _codex_limit(key: str, window, pct_key: str, minutes_key: str, reset_key: str):
     if not isinstance(window, dict):
         return None
     try:
-        pct = float(window["used_percent"])
+        pct = float(window[pct_key])
     except (KeyError, TypeError, ValueError):
         return None
-    seconds = window.get(seconds_key)
-    seconds = seconds * factor if isinstance(seconds, (int, float)) else None
-    reset = parse_reset(window.get(reset_key))
-    if reset is None and isinstance(window.get("reset_after_seconds"), (int, float)):
-        reset = datetime.fromtimestamp(now + window["reset_after_seconds"], tz=timezone.utc)
-    return Limit(key, window_label(seconds), max(0.0, pct), reset)
+    minutes = window.get(minutes_key)
+    seconds = minutes * 60 if isinstance(minutes, (int, float)) else None
+    return Limit(key, window_label(seconds), max(0.0, pct), parse_reset(window.get(reset_key)))
 
 
-def parse_codex_usage(payload, now: float | None = None) -> tuple[list[Limit], str | None]:
-    """Antwort von /wham/usage (wie `/status` in Codex)."""
-    now = time.time() if now is None else now
-    rate = payload.get("rate_limit") if isinstance(payload, dict) else None
-    if not isinstance(rate, dict):
+def parse_codex_rate_limits(result) -> tuple[list[Limit], str | None]:
+    """Antwort von `account/rateLimits/read` (wie `/status` in Codex)."""
+    by_id = result.get("rateLimitsByLimitId") if isinstance(result, dict) else None
+    rate = by_id.get("codex") if isinstance(by_id, dict) else None
+    if rate is None and isinstance(result, dict):
+        rate = result.get("rateLimits")
+    if not isinstance(rate, dict) or rate.get("limitId") not in (None, "codex"):
         raise RuntimeError("Antwort enthielt keine Limit-Daten.")
     limits = [
         limit
         for key in ("primary", "secondary")
-        if (limit := _codex_limit(key, rate.get(f"{key}_window"), now, "limit_window_seconds", 1, "reset_at"))
+        if (limit := _codex_limit(key, rate.get(key), "usedPercent", "windowDurationMins", "resetsAt"))
     ]
     if not limits:
         raise RuntimeError("Antwort enthielt keine Limit-Daten.")
-    plan = payload.get("plan_type")
+    plan = rate.get("planType")
     return limits, plan if isinstance(plan, str) else None
+
+
+CODEX_COMMAND = ["codex", "app-server"]
+CODEX_MESSAGES = [
+    {"id": 1, "method": "initialize",
+     "params": {"clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}}},
+    {"method": "initialized"},
+    {"id": 2, "method": "account/rateLimits/read"},
+]
 
 
 def parse_codex_rollout(line: bytes):
@@ -525,7 +514,7 @@ def parse_codex_rollout(line: bytes):
     limits = [
         limit
         for key in ("primary", "secondary")
-        if (limit := _codex_limit(key, rate.get(key), ts.timestamp(), "window_minutes", 60, "resets_at"))
+        if (limit := _codex_limit(key, rate.get(key), "used_percent", "window_minutes", "resets_at"))
     ]
     if not limits:
         return None
@@ -537,24 +526,27 @@ class CodexAccount(Account):
     def __init__(self, home: Path, profile: str):
         super().__init__(f"codex:{home.name}", f"Codex {profile}", "C")  # C = Codex, Profil im Namen
         self.home = home
-        self.expired_msg = (
-            f"Token abgelaufen. Codex in diesem Profil einmal starten "
-            f"(codex-{profile.lower()}); die Anzeige aktualisiert sich danach von selbst."
-        )
+        self.login_msg = f"Codex-Profil {profile} nicht angemeldet. Codex in diesem Profil starten und anmelden."
         self._newest: tuple[float, Path] | None = None
         self._live_seen: tuple[float, Path] | None = None
         self._full_scan_at = float("-inf")
 
-    def fetch(self, timeout: float = 15.0):
-        access, account = load_codex_auth(self.home, self.expired_msg)
-        payload = _get_json(
-            CODEX_USAGE_URL,
-            {"Authorization": f"Bearer {access}", "chatgpt-account-id": account},
-            timeout,
-            self.expired_msg,
-            "Zugriff verweigert (HTTP 403). Codex in diesem Profil neu anmelden.",
+    def fetch(self, timeout: float = FETCH_TIMEOUT):
+        # CODEX_HOME immer setzen: ein geerbter Wert zeigte sonst auf ein anderes Profil
+        answer = _client_request(
+            CODEX_COMMAND, CODEX_MESSAGES, lambda m: m.get("id") == 2 and "method" not in m,
+            f"Codex ({self.name})",
+            timeout, env={**os.environ, "CODEX_HOME": str(self.home)},
         )
-        return parse_codex_usage(payload)
+        error = answer.get("error")
+        if error is not None:
+            message = error.get("message") if isinstance(error, dict) else None
+            if isinstance(message, str) and "authentication required" in message:
+                raise AuthError(self.login_msg)
+            if isinstance(message, str) and "error sending request" in message:
+                raise NetworkError("Codex erreicht den Server nicht (offline?).")
+            raise RuntimeError(f"Codex: {message or 'Abfrage fehlgeschlagen'}")
+        return parse_codex_rate_limits(answer.get("result"))
 
     def credentials_path(self):
         return self.home / "auth.json"

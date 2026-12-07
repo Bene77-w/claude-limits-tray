@@ -1,15 +1,16 @@
-"""Tests für Datenquellen, Aktivitätserkennung und Auswahl (ohne Netzwerk, ohne GTK)."""
+"""Tests für Datenquellen, Aktivitätserkennung und Auswahl (ohne Netzwerk, ohne GTK).
 
-import base64
-import email.message
-import io
+Die Clients (claude, codex) werden durch kleine Python-Skripte im PATH ersetzt.
+"""
+
 import json
 import os
+import stat
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
-import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -18,40 +19,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import providers as p  # noqa: E402
 
 
-class _Resp(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
-def _http_error(code, headers=None):
-    msg = email.message.Message()
-    for k, v in (headers or {}).items():
-        msg[k] = v
-    return urllib.error.HTTPError("https://x", code, "x", msg, None)
-
-
-def _jwt(exp):
-    body = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
-    return f"h.{body}.s"
-
-
-CODEX_PLUS = {
-    "plan_type": "plus",
-    "rate_limit": {
-        "primary_window": {"used_percent": 42, "limit_window_seconds": 18000, "reset_at": 1792727004},
-        "secondary_window": {"used_percent": 7, "limit_window_seconds": 604800, "reset_after_seconds": 600},
+CLAUDE_USAGE = {
+    "subscription_type": "pro",
+    "rate_limits_available": True,
+    "rate_limits": {
+        "five_hour": {"utilization": 58, "resets_at": "2026-12-07T07:40:00.469008+00:00"},
+        "seven_day": {"utilization": 46, "resets_at": "2026-12-12T01:00:00+00:00"},
+        "seven_day_opus": None,
+        "extra_usage": {"is_enabled": False},
     },
 }
-CODEX_FREE = {
-    "plan_type": "free",
-    "rate_limit": {
-        "primary_window": {"used_percent": 1, "limit_window_seconds": 2592000, "reset_at": 1795033425},
-        "secondary_window": None,
-    },
+CODEX_WINDOWS = {
+    "limitId": "codex", "planType": "plus",
+    "primary": {"usedPercent": 29, "windowDurationMins": 300, "resetsAt": 1796617838},
+    "secondary": {"usedPercent": 82, "windowDurationMins": 10080, "resetsAt": 1796890791},
 }
+CODEX_PLUS = {"rateLimits": CODEX_WINDOWS, "rateLimitsByLimitId": {"codex": CODEX_WINDOWS}}
+CODEX_FREE = {"rateLimits": {
+    "limitId": "codex", "planType": "free", "secondary": None,
+    "primary": {"usedPercent": 1, "windowDurationMins": 43200, "resetsAt": 1798318276},
+}}
 
 
 def _rollout_line(ts, used, limit_id="codex"):
@@ -70,34 +57,117 @@ class TempDirTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
-        env = mock.patch.dict(os.environ, {}, clear=False)
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        env = mock.patch.dict(os.environ, {"PATH": str(self.bin)})
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+
+    def fake_client(self, name, body):
+        """Legt einen Client an; er schreibt argv und CODEX_HOME nach <name>.args."""
+        path = self.bin / name
+        path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''
+            import json, os, sys, time
+            with open({str(self.bin / (name + ".args"))!r}, "w") as fh:
+                json.dump({{"argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME"),
+                           "api_key": "ANTHROPIC_API_KEY" in os.environ, "pid": os.getpid()}}, fh)
+            def send(obj):
+                sys.stdout.write(json.dumps(obj) + "\\n")
+                sys.stdout.flush()
+        ''') + textwrap.dedent(body))
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+    def client_args(self, name):
+        return json.loads((self.bin / (name + ".args")).read_text())
+
+
+class ClientRequestTest(TempDirTest):
+    def request(self, timeout=10.0):
+        return p._client_request(["fake"], [{"id": 1}], lambda m: m.get("id") == 1, "Fake", timeout)
+
+    def test_skips_noise_and_waits_for_answer_with_open_stdin(self):
+        # Wie codex app-server: liest bis EOF, antwortet aber vorher
+        self.fake_client("fake", """
+            sys.stdout.write("kein json\\n")
+            send({"type": "system"})
+            line = sys.stdin.readline()
+            send({"id": json.loads(line)["id"], "ok": True})
+            sys.stdin.read()
+        """)
+        self.assertEqual(self.request(), {"id": 1, "ok": True})
+
+    def test_answer_split_across_reads_after_large_output(self):
+        self.fake_client("fake", """
+            sys.stdout.write(json.dumps({"type": "noise", "data": "x" * 200_000}) + "\\n")
+            sys.stdout.write('{"id": 1, "o')
+            sys.stdout.flush()
+            time.sleep(0.3)
+            sys.stdout.write('k": true}\\n')
+            sys.stdout.flush()
+        """)
+        self.assertEqual(self.request(), {"id": 1, "ok": True})
+
+    def test_finds_client_in_local_bin_outside_path(self):
+        local_bin = self.dir / ".local" / "bin"
+        local_bin.parent.mkdir()
+        self.bin.rename(local_bin)
+        self.bin = local_bin
+        self.fake_client("fake", "send({'id': 1})\n")
+        with mock.patch.object(p, "HOME", self.dir), mock.patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(self.request(), {"id": 1})
+
+    def test_exit_without_answer(self):
+        self.fake_client("fake", "send({'id': 99})\n")
+        with self.assertRaises(RuntimeError) as ctx:
+            self.request()
+        self.assertNotIsInstance(ctx.exception, p.NetworkError)
+
+    def test_timeout_is_network_error(self):
+        self.fake_client("fake", "time.sleep(30)\n")
+        start = time.monotonic()
+        with self.assertRaises(p.NetworkError):
+            self.request(timeout=0.5)
+        self.assertLess(time.monotonic() - start, 5)  # Client wird beendet, nicht abgewartet
+        with self.assertRaises(ProcessLookupError):
+            os.kill(self.client_args("fake")["pid"], 0)  # beendet und abgeholt, kein Zombie
+
+    def test_missing_client(self):
+        with mock.patch.object(p, "HOME", self.dir):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.request()
+        self.assertIn("nicht gefunden", str(ctx.exception))
 
 
 # --------------------------------------------------------------------- Claude
 
 
 class ClaudeParseTest(unittest.TestCase):
+    def test_usage_and_plan(self):
+        limits, plan = p.parse_claude_usage(CLAUDE_USAGE)
+        self.assertEqual(plan, "pro")
+        self.assertEqual([(l.key, l.percent) for l in limits], [("five_hour", 58.0), ("seven_day", 46.0)])
+        self.assertEqual(limits[0].resets_at.tzinfo is not None, True)
+
     def test_utilization_is_percent_even_when_small(self):
-        limits = p.parse_claude_usage(
-            {"five_hour": {"utilization": 1.0}, "seven_day": {"utilization": 0.0}}
+        limits, _ = p.parse_claude_usage(
+            {"rate_limits": {"five_hour": {"utilization": 1.0}, "seven_day": {"utilization": 0.0}}}
         )
         self.assertEqual([(l.key, l.percent) for l in limits], [("five_hour", 1.0), ("seven_day", 0.0)])
 
     def test_order_nulls_and_over_100(self):
-        limits = p.parse_claude_usage(
-            {"seven_day": {"utilization": 31}, "five_hour": {"utilization": 112.5},
-             "seven_day_opus": None, "seven_day_sonnet": {"utilization": None}}
-        )
+        limits, _ = p.parse_claude_usage({"rate_limits": {
+            "seven_day": {"utilization": 31}, "five_hour": {"utilization": 112.5},
+            "seven_day_opus": None, "seven_day_sonnet": {"utilization": None}}})
         self.assertEqual([(l.key, l.percent) for l in limits], [("five_hour", 112.5), ("seven_day", 31.0)])
 
-    def test_nested_and_empty(self):
-        self.assertEqual(p.parse_claude_usage({"usage": {"five_hour": {"utilization": 5}}})[0].percent, 5.0)
-        for payload in ({}, {"five_hour": None}, [], "x"):
-            with self.assertRaises(RuntimeError):
+    def test_not_logged_in_and_empty(self):
+        with self.assertRaises(p.AuthError):
+            p.parse_claude_usage({"rate_limits_available": False, "rate_limits": None})
+        for payload in ({}, {"rate_limits_available": True, "rate_limits": None},
+                        {"rate_limits": {"five_hour": None}}, [], "x"):
+            with self.subTest(payload=payload), self.assertRaises(RuntimeError) as ctx:
                 p.parse_claude_usage(payload)
+            self.assertNotIsInstance(ctx.exception, p.AuthError)
 
     def test_reset_parsing(self):
         self.assertEqual(p.parse_reset("2026-10-23T00:39:59+00:00").tzinfo, timezone.utc)
@@ -106,85 +176,47 @@ class ClaudeParseTest(unittest.TestCase):
         self.assertIsNone(p.parse_reset("kaputt"))
 
 
-class ClaudeAuthTest(TempDirTest):
-    def write(self, data):
-        path = self.dir / "cred.json"
-        path.write_text(data if isinstance(data, str) else json.dumps(data))
-        return path
-
-    def test_claude_login_and_plan(self):
-        path = self.write({"claudeAiOauth": {"accessToken": "ok", "subscriptionType": "pro",
-                                              "expiresAt": (time.time() + 3600) * 1000}})
-        self.assertEqual(p.load_claude_auth(path), ("ok", "pro"))
-
-    def test_env_wins(self):
-        path = self.write({"claudeAiOauth": {"accessToken": "file"}})
-        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "env"
-        self.assertEqual(p.load_claude_auth(path)[0], "env")
-
-    def test_never_uses_other_tokens(self):
-        path = self.write({"mcpOAuth": {"notion|abc": {"accessToken": "NOTION-SECRET"}},
-                           "x": {"token_type": "Bearer"}})
-        with self.assertRaises(p.AuthError) as ctx:
-            p.load_claude_auth(path)
-        self.assertNotIn("NOTION-SECRET", str(ctx.exception))
-
-    def test_expired_missing_corrupt(self):
-        path = self.write({"claudeAiOauth": {"accessToken": "old", "expiresAt": (time.time() - 60) * 1000}})
-        with self.assertRaises(p.AuthError):
-            p.load_claude_auth(path)
-        with self.assertRaises(p.AuthError):
-            p.load_claude_auth(self.dir / "fehlt.json")
-        with self.assertRaises(RuntimeError) as ctx:
-            p.load_claude_auth(self.write("{halb"))
-        self.assertNotIsInstance(ctx.exception, p.AuthError)  # nur vorübergehend
-
-
 class ClaudeFetchTest(TempDirTest):
     def setUp(self):
         super().setUp()
-        cred = self.dir / "cred.json"
-        cred.write_text(json.dumps({"claudeAiOauth": {"accessToken": "t"}}))
-        self.account = p.ClaudeAccount(projects=self.dir, credentials=cred)
+        self.account = p.ClaudeAccount(projects=self.dir, credentials=self.dir / "cred.json")
 
-    def fetch_with(self, side_effect):
-        with mock.patch.object(p, "_urlopen", side_effect=side_effect):
-            return self.account.fetch()
+    def claude_answers(self, response):
+        self.fake_client("claude", f"""
+            request = json.loads(sys.stdin.readline())
+            send({{"type": "control_response",
+                   "response": dict({response!r}, request_id=request["request_id"])}})
+        """)
 
-    def test_success(self):
-        body = json.dumps({"five_hour": {"utilization": 18.0}}).encode()
-        limits, _plan = self.fetch_with(lambda *a, **k: _Resp(body))
-        self.assertEqual(limits[0].percent, 18.0)
+    def test_get_usage_without_hooks_or_session(self):
+        self.claude_answers({"subtype": "success", "response": CLAUDE_USAGE})
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk"}):
+            limits, plan = self.account.fetch()
+        self.assertFalse(self.client_args("claude")["api_key"])  # Abo statt API-Key
+        self.assertEqual((plan, [l.percent for l in limits]), ("pro", [58.0, 46.0]))
+        argv = self.client_args("claude")["argv"]
+        for flag in ("-p", "--safe-mode", "--no-session-persistence"):
+            self.assertIn(flag, argv)
 
-    def test_error_mapping(self):
-        cases = [
-            (_http_error(401), p.AuthError, p.AUTH_RETRY_SECONDS),
-            (_http_error(403), p.AuthError, p.AUTH_RETRY_SECONDS),
-            (_http_error(429, {"Retry-After": "600"}), p.RateLimitError, 600),
-            (_http_error(429, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}), p.RateLimitError,
-             p.ERROR_RETRY_SECONDS),
-            (_http_error(429, {"Retry-After": "0"}), p.RateLimitError, p.ERROR_RETRY_SECONDS),
-            (_http_error(500), RuntimeError, p.ERROR_RETRY_SECONDS),
-            (urllib.error.URLError("offline"), p.NetworkError, p.NETWORK_RETRY_SECONDS),
-            (TimeoutError(), p.NetworkError, p.NETWORK_RETRY_SECONDS),
-            (p.http.client.IncompleteRead(b""), p.NetworkError, p.NETWORK_RETRY_SECONDS),
-            (_http_error(302), RuntimeError, p.ERROR_RETRY_SECONDS),
-        ]
-        for error, exc_type, delay in cases:
-            with self.subTest(error=error):
-                with self.assertRaises(exc_type) as ctx:
-                    self.fetch_with(error)
-                self.assertEqual(p.retry_delay(ctx.exception), delay)
+    def test_error_response(self):
+        self.claude_answers({"subtype": "error", "error": "kaputt"})
+        with self.assertRaises(RuntimeError) as ctx:
+            self.account.fetch()
+        self.assertIn("kaputt", str(ctx.exception))
+        self.assertEqual(p.retry_delay(ctx.exception), p.ERROR_RETRY_SECONDS)
 
-    def test_invalid_json(self):
-        with self.assertRaises(RuntimeError):
-            self.fetch_with(lambda *a, **k: _Resp(b"<html>"))
+    def test_no_snapshot_offline(self):
+        self.claude_answers({"subtype": "success",
+                             "response": {"rate_limits_available": True, "rate_limits": None}})
+        with self.assertRaises(p.NetworkError):
+            self.account.fetch()
 
-    def test_redirects_are_not_followed(self):
-        handler = p._NoRedirect()
-        req = p.urllib.request.Request("https://chatgpt.com/x", headers={"Authorization": "Bearer t"})
-        self.assertIsNone(handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/"))
-        self.assertTrue(any(isinstance(h, p._NoRedirect) for h in p._OPENER.handlers))
+    def test_logged_out(self):
+        self.claude_answers({"subtype": "success",
+                             "response": {"rate_limits_available": False, "rate_limits": None}})
+        with self.assertRaises(p.AuthError) as ctx:
+            self.account.fetch()
+        self.assertEqual(p.retry_delay(ctx.exception), p.AUTH_RETRY_SECONDS)
 
 
 class ClaudeActivityTest(TempDirTest):
@@ -225,19 +257,26 @@ class ClaudeActivityTest(TempDirTest):
 
 class CodexParseTest(unittest.TestCase):
     def test_plus(self):
-        limits, plan = p.parse_codex_usage(CODEX_PLUS, now=1000.0)
+        limits, plan = p.parse_codex_rate_limits(CODEX_PLUS)
         self.assertEqual(plan, "plus")
-        self.assertEqual([(l.label, l.percent) for l in limits], [("5-Stunden-Limit", 42.0), ("Wochen-Limit", 7.0)])
-        self.assertEqual(limits[1].resets_at.timestamp(), 1600.0)  # aus reset_after_seconds
+        self.assertEqual([(l.label, l.percent) for l in limits], [("5-Stunden-Limit", 29.0), ("Wochen-Limit", 82.0)])
+        self.assertEqual(limits[0].resets_at.timestamp(), 1796617838)
 
     def test_free_30_days(self):
-        limits, plan = p.parse_codex_usage(CODEX_FREE)
+        limits, plan = p.parse_codex_rate_limits(CODEX_FREE)
         self.assertEqual((plan, [l.label for l in limits]), ("free", ["30-Tage-Limit"]))
 
+    def test_prefers_codex_bucket(self):
+        other = {"limitId": "code_review", "primary": {"usedPercent": 99, "windowDurationMins": 300}}
+        limits, _ = p.parse_codex_rate_limits({"rateLimits": other, "rateLimitsByLimitId": {"codex": CODEX_WINDOWS}})
+        self.assertEqual(limits[0].percent, 29.0)
+        with self.assertRaises(RuntimeError):
+            p.parse_codex_rate_limits({"rateLimits": other})
+
     def test_no_limits(self):
-        for payload in ({}, {"rate_limit": {"primary_window": None}}, None):
+        for payload in ({}, {"rateLimits": {"primary": None}}, None):
             with self.assertRaises(RuntimeError):
-                p.parse_codex_usage(payload)
+                p.parse_codex_rate_limits(payload)
 
     def test_rollout_line(self):
         ts, limits, plan = p.parse_codex_rollout(_rollout_line("2026-10-19T21:08:21.789Z", 42.0).encode())
@@ -261,32 +300,40 @@ class CodexAccountTest(TempDirTest):
         self.home.mkdir()
         self.account = p.CodexAccount(self.home, "B")
 
-    def auth(self, exp_offset=3600, **tokens):
-        tokens = {"access_token": _jwt(time.time() + exp_offset), "account_id": "acc-1", **tokens}
-        (self.home / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": tokens}))
+    def codex_answers(self, reply):
+        # Antwortet erst nach initialize/initialized, wie der echte app-server
+        self.fake_client("codex", f"""
+            for line in sys.stdin:
+                message = json.loads(line)
+                if message.get("method") == "initialize":
+                    send({{"id": message["id"], "result": {{}}}})
+                elif message.get("id") == 2:
+                    send(dict({reply!r}, id=2))
+        """)
 
-    def test_fetch_sends_token_only_to_chatgpt(self):
-        self.auth()
-        seen = {}
-
-        def urlopen(req, timeout=0):  # noqa: ARG001
-            seen["url"] = req.full_url
-            seen["account"] = req.get_header("Chatgpt-account-id")
-            return _Resp(json.dumps(CODEX_PLUS).encode())
-
-        with mock.patch.object(p, "_urlopen", side_effect=urlopen):
+    def test_fetch_uses_profile_home(self):
+        self.codex_answers({"result": CODEX_PLUS})
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.dir / ".codex")}):
             limits, plan = self.account.fetch()
-        self.assertEqual(seen, {"url": "https://chatgpt.com/backend-api/wham/usage", "account": "acc-1"})
         self.assertEqual((plan, len(limits)), ("plus", 2))
+        args = self.client_args("codex")
+        self.assertEqual((args["argv"], args["codex_home"]), (["app-server"], str(self.home)))
 
-    def test_expired_and_api_key_mode(self):
-        self.auth(exp_offset=-60)
+    def test_errors(self):
+        self.codex_answers({"error": {"code": -32600,
+                                      "message": "codex account authentication required to read rate limits"}})
         with self.assertRaises(p.AuthError) as ctx:
             self.account.fetch()
-        self.assertIn("codex-b", str(ctx.exception))
-        (self.home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk", "tokens": None}))
-        with self.assertRaises(p.AuthError):
+        self.assertIn("Profil B", str(ctx.exception))
+        self.codex_answers({"error": {"code": -32603, "message": "failed to fetch codex rate limits: "
+                                      "error sending request for url (https://chatgpt.com/x)"}})
+        with self.assertRaises(p.NetworkError):
             self.account.fetch()
+        self.codex_answers({"error": {"code": -32603, "message": "failed to fetch codex rate limits"}})
+        with self.assertRaises(RuntimeError) as ctx:
+            self.account.fetch()
+        self.assertNotIsInstance(ctx.exception, (p.AuthError, p.NetworkError))
+        self.assertIn("failed to fetch", str(ctx.exception))
 
     def test_activity_and_live_limits(self):
         day = self.home / "sessions" / "2026" / "10" / "23"
@@ -399,19 +446,14 @@ class ChooseAccountTest(unittest.TestCase):
 
 
 class AccountStateTest(unittest.TestCase):
-    def test_rate_limit_backoff_grows_and_blocks_manual(self):
-        exc = p.RateLimitError("429", retry_after=0)
-        self.assertEqual([p.retry_delay(exc, n) for n in range(1, 7)], [180, 360, 720, 1440, 1800, 1800])
-        self.assertEqual(p.retry_delay(p.RateLimitError("429", retry_after=900), 1), 900)
+    def test_error_pauses_automatic_refresh(self):
         account = _account("a")
-        account.apply_error(exc, 0.0)
-        account.apply_error(exc, 0.0)
-        self.assertEqual(account.retry_after, 360)
-        self.assertFalse(account.manual_refresh_allowed(100))
+        account.apply_error(RuntimeError("kaputt"), 0.0)
+        self.assertEqual(account.retry_after, p.ERROR_RETRY_SECONDS)
         self.assertFalse(account.refresh_due(100, 60))
-        self.assertTrue(account.refresh_due(361, 60))
+        self.assertTrue(account.refresh_due(p.ERROR_RETRY_SECONDS + 1, 60))
         account.apply_success([], 400.0)
-        self.assertEqual(account.rate_limit_streak, 0)
+        self.assertEqual((account.error, account.retry_after), (None, 0.0))
 
     def test_refresh_due_interval(self):
         account = _account("a", 5)
@@ -435,21 +477,18 @@ class ApplyLiveTest(unittest.TestCase):
 
 
 class ApplyLiveKeepsBackoffTest(unittest.TestCase):
-    def test_live_values_do_not_lift_rate_limit_pause(self):
+    def test_live_values_do_not_lift_error_pause(self):
         now = 100_000.0
         account = _account("b", 5)
-        account.apply_error(p.RateLimitError("429", retry_after=0), now - 30)
+        account.apply_error(RuntimeError("kaputt"), now - 30)
         pause_until = account.retry_after
         limits = [p.Limit("primary", "5-Stunden-Limit", 30, None)]
         self.assertTrue(account.apply_live((now - 5, limits, "plus"), now))
         self.assertEqual((account.limits[0].percent, account.error), (30, None))
         self.assertFalse(account.is_stale())
-        self.assertEqual((account.rate_limited, account.retry_after), (True, pause_until))
-        self.assertFalse(account.manual_refresh_allowed(now))
+        self.assertEqual(account.retry_after, pause_until)
         self.assertFalse(account.refresh_due(now, 60))
         self.assertTrue(account.refresh_due(pause_until + 1, 60))  # danach Abruf zur Bestätigung
-        account.apply_error(p.RateLimitError("429", retry_after=0), pause_until + 2)
-        self.assertEqual(account.rate_limit_streak, 2)  # Backoff wächst weiter
 
 
 class DiscoverAndCacheTest(TempDirTest):
