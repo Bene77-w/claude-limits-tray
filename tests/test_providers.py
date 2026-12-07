@@ -69,7 +69,8 @@ class TempDirTest(unittest.TestCase):
         path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''
             import json, os, sys, time
             with open({str(self.bin / (name + ".args"))!r}, "w") as fh:
-                json.dump({{"argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME")}}, fh)
+                json.dump({{"argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME"),
+                           "api_key": "ANTHROPIC_API_KEY" in os.environ, "pid": os.getpid()}}, fh)
             def send(obj):
                 sys.stdout.write(json.dumps(obj) + "\\n")
                 sys.stdout.flush()
@@ -95,6 +96,26 @@ class ClientRequestTest(TempDirTest):
         """)
         self.assertEqual(self.request(), {"id": 1, "ok": True})
 
+    def test_answer_split_across_reads_after_large_output(self):
+        self.fake_client("fake", """
+            sys.stdout.write(json.dumps({"type": "noise", "data": "x" * 200_000}) + "\\n")
+            sys.stdout.write('{"id": 1, "o')
+            sys.stdout.flush()
+            time.sleep(0.3)
+            sys.stdout.write('k": true}\\n')
+            sys.stdout.flush()
+        """)
+        self.assertEqual(self.request(), {"id": 1, "ok": True})
+
+    def test_finds_client_in_local_bin_outside_path(self):
+        local_bin = self.dir / ".local" / "bin"
+        local_bin.parent.mkdir()
+        self.bin.rename(local_bin)
+        self.bin = local_bin
+        self.fake_client("fake", "send({'id': 1})\n")
+        with mock.patch.object(p, "HOME", self.dir), mock.patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(self.request(), {"id": 1})
+
     def test_exit_without_answer(self):
         self.fake_client("fake", "send({'id': 99})\n")
         with self.assertRaises(RuntimeError) as ctx:
@@ -107,6 +128,8 @@ class ClientRequestTest(TempDirTest):
         with self.assertRaises(p.NetworkError):
             self.request(timeout=0.5)
         self.assertLess(time.monotonic() - start, 5)  # Client wird beendet, nicht abgewartet
+        with self.assertRaises(ProcessLookupError):
+            os.kill(self.client_args("fake")["pid"], 0)  # beendet und abgeholt, kein Zombie
 
     def test_missing_client(self):
         with mock.patch.object(p, "HOME", self.dir):
@@ -167,7 +190,9 @@ class ClaudeFetchTest(TempDirTest):
 
     def test_get_usage_without_hooks_or_session(self):
         self.claude_answers({"subtype": "success", "response": CLAUDE_USAGE})
-        limits, plan = self.account.fetch()
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk"}):
+            limits, plan = self.account.fetch()
+        self.assertFalse(self.client_args("claude")["api_key"])  # Abo statt API-Key
         self.assertEqual((plan, [l.percent for l in limits]), ("pro", [58.0, 46.0]))
         argv = self.client_args("claude")["argv"]
         for flag in ("-p", "--safe-mode", "--no-session-persistence"):
@@ -179,6 +204,12 @@ class ClaudeFetchTest(TempDirTest):
             self.account.fetch()
         self.assertIn("kaputt", str(ctx.exception))
         self.assertEqual(p.retry_delay(ctx.exception), p.ERROR_RETRY_SECONDS)
+
+    def test_no_snapshot_offline(self):
+        self.claude_answers({"subtype": "success",
+                             "response": {"rate_limits_available": True, "rate_limits": None}})
+        with self.assertRaises(p.NetworkError):
+            self.account.fetch()
 
     def test_logged_out(self):
         self.claude_answers({"subtype": "success",
@@ -294,10 +325,14 @@ class CodexAccountTest(TempDirTest):
         with self.assertRaises(p.AuthError) as ctx:
             self.account.fetch()
         self.assertIn("Profil B", str(ctx.exception))
+        self.codex_answers({"error": {"code": -32603, "message": "failed to fetch codex rate limits: "
+                                      "error sending request for url (https://chatgpt.com/x)"}})
+        with self.assertRaises(p.NetworkError):
+            self.account.fetch()
         self.codex_answers({"error": {"code": -32603, "message": "failed to fetch codex rate limits"}})
         with self.assertRaises(RuntimeError) as ctx:
             self.account.fetch()
-        self.assertNotIsInstance(ctx.exception, p.AuthError)
+        self.assertNotIsInstance(ctx.exception, (p.AuthError, p.NetworkError))
         self.assertIn("failed to fetch", str(ctx.exception))
 
     def test_activity_and_live_limits(self):

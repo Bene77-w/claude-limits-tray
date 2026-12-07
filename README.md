@@ -70,6 +70,7 @@ To uninstall, run `./uninstall.sh` from the cloned folder. It stops the tray and
 
 - The app never reads, holds, or sends login tokens and makes no network requests of its own. Each client authenticates, renews its tokens, and talks to its servers itself.
 - Each client process ends as soon as it has answered, after 30 seconds at most.
+- Claude Code shares one usage snapshot across its processes and contacts the server at most once a minute. While it can’t reach the server, it keeps returning that snapshot for up to an hour without saying how old it is, so Claude values can look current while you’re offline.
 - The local cache at `~/.cache/claude-limits-tray/usage.json` contains profile keys, plan names, update timestamps, limit identifiers and labels, usage percentages, and reset times.
 
 ## Troubleshooting
@@ -78,8 +79,8 @@ To uninstall, run `./uninstall.sh` from the cloned folder. It stops the tray and
 | --- | --- |
 | `nicht angemeldet` (not signed in) | Sign in with `/login` in Claude Code or in the affected Codex profile. The tray retries after the login file is updated. |
 | `nicht gefunden` (not found) | Install the client or add its directory to `PATH`. |
-| `antwortet nicht` (no response) | The client didn’t answer within 30 seconds, usually because you’re offline. The tray retries after a minute. |
-| Dim tray icon | The values are stale, for example because you’re offline or a request failed. Open the window for details. |
+| `offline?` or `antwortet nicht` (no response) | The client can’t reach its server or didn’t answer within 30 seconds. The tray retries after a minute. |
+| Dim tray icon | The values are stale, for example because a request failed. Open the window for details. |
 | No tray icon | Check `usage-tray status` and the startup log. If the app is running, check that your panel supports StatusNotifierItems. |
 
 ## Development

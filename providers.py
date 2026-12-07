@@ -13,6 +13,7 @@ import os
 import re
 import selectors
 import shutil
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ CLIENT_VERSION = "1.3"
 FETCH_TIMEOUT = 30.0            # Start des Clients plus Abfrage
 
 ACTIVE_SECONDS = 600            # so lange gilt ein Abo nach der letzten Nutzung als "in Benutzung"
-NETWORK_RETRY_SECONDS = 60      # Client antwortet nicht rechtzeitig
+NETWORK_RETRY_SECONDS = 60      # offline oder Client antwortet nicht rechtzeitig
 ERROR_RETRY_SECONDS = 180       # Fehlermeldung des Clients, kaputte Antwort
 AUTH_RETRY_SECONDS = 300        # nicht angemeldet (Dateiänderung löst früher aus)
 TAIL_BYTES = 256 * 1024         # so viel vom Ende einer Sitzungsdatei wird gelesen
@@ -61,7 +62,7 @@ class AuthError(RuntimeError):
 
 
 class NetworkError(RuntimeError):
-    """Der Client hat nicht rechtzeitig geantwortet (meist offline)."""
+    """Der Client erreicht seinen Server nicht oder antwortet nicht rechtzeitig."""
 
 
 def retry_delay(exc: Exception) -> int:
@@ -131,7 +132,9 @@ def _client_request(cmd: list[str], messages: list[dict], is_answer, label: str,
     die erste Antwortzeile, für die `is_answer` wahr ist.
 
     stdin bleibt bis zur Antwort offen, weil `codex app-server` bei EOF sofort
-    endet. Danach wird der Client beendet; er läuft nie über die Abfrage hinaus.
+    endet. Nach der Antwort endet der Client selbst (EOF), sonst und bei
+    Fehlern per SIGTERM, zuletzt SIGKILL für seine ganze Prozessgruppe; er
+    läuft nie über die Abfrage hinaus.
     """
     try:
         proc = subprocess.Popen(
@@ -141,6 +144,7 @@ def _client_request(cmd: list[str], messages: list[dict], is_answer, label: str,
         )
     except OSError as exc:
         raise RuntimeError(f"{label} ließ sich nicht starten: {type(exc).__name__}") from None
+    answered = False
     try:
         try:
             proc.stdin.write(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
@@ -165,16 +169,25 @@ def _client_request(cmd: list[str], messages: list[dict], is_answer, label: str,
                     except ValueError:
                         continue
                     if isinstance(message, dict) and is_answer(message):
+                        answered = True
                         return message
     finally:
         try:
             proc.stdin.close()
         except OSError:
             pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        # Claude Code schreibt beim Beenden noch seinen Limit-Snapshot: nach
+        # einer Antwort Zeit lassen, einen hängenden Client sofort beenden
+        for stop in ((None,) if answered else ()) + (proc.terminate,):
+            if stop:
+                stop()
+            try:
+                proc.wait(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
         proc.stdout.close()
 
@@ -339,8 +352,16 @@ CLAUDE_COMMAND = [
 ]
 """--safe-mode: keine Hooks, MCP-Server oder Plugins; --no-session-persistence:
 keine Sitzungsdatei, die die Aktivitätserkennung als Nutzung werten würde.
-Ohne Nutzernachricht schickt Claude Code keine Anfrage an ein Modell."""
-CLAUDE_USAGE_REQUEST = {"type": "control_request", "request_id": "usage", "request": {"subtype": "get_usage"}}
+Ohne Nutzernachricht schickt Claude Code keine Anfrage an ein Modell.
+
+Claude Code teilt einen Limit-Snapshot über alle seine Prozesse, fragt den
+Server höchstens einmal je Minute und pausiert bei 429 selbst. Offline liefert
+es den Snapshot bis zu einer Stunde weiter, ohne sein Alter anzugeben."""
+CLAUDE_USAGE_REQUEST = {
+    "type": "control_request", "request_id": "usage",
+    # ohne skip_behaviors liest Claude Code alle Transkripte der letzten 7 Tage
+    "request": {"subtype": "get_usage", "skip_behaviors": True},
+}
 
 
 def parse_claude_usage(response) -> tuple[list[Limit], str | None]:
@@ -352,7 +373,8 @@ def parse_claude_usage(response) -> tuple[list[Limit], str | None]:
         raise AuthError("Kein Claude-Abo angemeldet. Claude Code starten und /login ausführen.")
     data = response.get("rate_limits")
     if not isinstance(data, dict):
-        raise RuntimeError("Claude Code lieferte keine Limits.")
+        # kein Snapshot jünger als eine Stunde und der Server nicht erreichbar
+        raise NetworkError("Claude Code hat keine aktuellen Limits (offline?).")
     limits = []
     for key, label in CLAUDE_LIMIT_KEYS:
         entry = data.get(key)
@@ -386,8 +408,10 @@ class ClaudeAccount(Account):
         self._model_cache: dict[Path, tuple[float, str | None]] = {}
 
     def fetch(self, timeout: float = FETCH_TIMEOUT):
+        # Ohne ANTHROPIC_API_KEY, sonst nutzt `claude -p` den Key statt des Abos
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
         answer = _client_request(
-            CLAUDE_COMMAND, [CLAUDE_USAGE_REQUEST], _is_claude_answer, "Claude Code", timeout
+            CLAUDE_COMMAND, [CLAUDE_USAGE_REQUEST], _is_claude_answer, "Claude Code", timeout, env
         )["response"]
         if answer.get("subtype") != "success":
             raise RuntimeError(f"Claude Code: {answer.get('error') or 'Abfrage fehlgeschlagen'}")
@@ -510,7 +534,8 @@ class CodexAccount(Account):
     def fetch(self, timeout: float = FETCH_TIMEOUT):
         # CODEX_HOME immer setzen: ein geerbter Wert zeigte sonst auf ein anderes Profil
         answer = _client_request(
-            CODEX_COMMAND, CODEX_MESSAGES, lambda m: m.get("id") == 2, f"Codex ({self.name})",
+            CODEX_COMMAND, CODEX_MESSAGES, lambda m: m.get("id") == 2 and "method" not in m,
+            f"Codex ({self.name})",
             timeout, env={**os.environ, "CODEX_HOME": str(self.home)},
         )
         error = answer.get("error")
@@ -518,6 +543,8 @@ class CodexAccount(Account):
             message = error.get("message") if isinstance(error, dict) else None
             if isinstance(message, str) and "authentication required" in message:
                 raise AuthError(self.login_msg)
+            if isinstance(message, str) and "error sending request" in message:
+                raise NetworkError("Codex erreicht den Server nicht (offline?).")
             raise RuntimeError(f"Codex: {message or 'Abfrage fehlgeschlagen'}")
         return parse_codex_rate_limits(answer.get("result"))
 

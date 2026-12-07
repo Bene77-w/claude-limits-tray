@@ -52,7 +52,7 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
 |---|---:|---|
 | `~/claude-limits-tray/claude_limits_tray.py` | 927 | Tray-Item, Menü, Fenster |
 | `~/claude-limits-tray/providers.py` | 722 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache |
-| `~/claude-limits-tray/tests/` | 567 | Unit-Tests (Abruf, Token-Auswahl, Backoff, Auswahl, Icon, Timer-Takt) |
+| `~/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
 | `~/claude-limits-tray/usage-tray` | — | Befehl `start`/`stop`/`status` (findet die Instanz über D-Bus) |
 | `~/claude-limits-tray/install.sh` / `uninstall.sh` | — | Befehl `usage-tray` einrichten bzw. entfernen |

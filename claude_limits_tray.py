@@ -626,7 +626,7 @@ class LimitsApp:
         box.pack_start(rows, False, False, 0)
 
         if account.error:
-            error = _label(account.error or "Unbekannter Fehler", "hint")
+            error = _label(account.error, "hint")
             error.set_line_wrap(True)
             error.set_max_width_chars(44)
             box.pack_start(error, False, False, 0)
