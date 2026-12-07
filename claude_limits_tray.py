@@ -626,7 +626,7 @@ class LimitsApp:
         box.pack_start(rows, False, False, 0)
 
         if account.error:
-            error = _label(self._error_text(account), "hint")
+            error = _label(account.error or "Unbekannter Fehler", "hint")
             error.set_line_wrap(True)
             error.set_max_width_chars(44)
             box.pack_start(error, False, False, 0)
@@ -635,12 +635,6 @@ class LimitsApp:
 
         self.sections_box.pack_start(box, False, False, 0)
         self.sections.append({"account": account, "badge": badge, "status": status, "resets": resets})
-
-    @staticmethod
-    def _error_text(account: Account) -> str:
-        if account.rate_limited:
-            return "Anfrage-Limit erreicht (HTTP 429) – automatische Pause bis zum nächsten Versuch."
-        return account.error or "Unbekannter Fehler"
 
     def render(self):
         for child in self.sections_box.get_children():
@@ -801,10 +795,8 @@ class LimitsApp:
     def force_refresh(self):
         if not self.win.get_visible():
             self.open_window()
-        now = time.time()
         for account in self.accounts:
-            if account.manual_refresh_allowed(now):
-                self.refresh(account)
+            self.refresh(account)
 
     def _schedule(self) -> bool:
         """Takt anpassen: sekündlich nur bei offenem Fenster (Countdowns),
