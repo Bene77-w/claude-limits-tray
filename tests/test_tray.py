@@ -58,6 +58,37 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(clt.menu_item_props(3)["type"], "separator")
         self.assertEqual(dict(clt.menu_item_props(1, ["label"])), {"label": "Fenster öffnen"})
 
+    def test_spend_formatting_and_summary(self):
+        spend = p.WeeklySpend(
+            week_start=0, updated_at=0,
+            usd={p.DEEPSEEK: 1.0711, p.OPENROUTER: 0.0},
+            usd_per_eur=1.0711, fx_date="2026-12-17",
+        )
+        self.assertEqual(clt.spend_amount_text(spend), "1,00 €")
+        self.assertEqual(clt.spend_amount_text(spend, p.DEEPSEEK), "1,00 €")
+        self.assertEqual(clt.spend_amount_text(spend, p.OPENROUTER), "0,00 €")
+        self.assertEqual(clt.spend_note(spend), "geschätzt · Kurs vom 17.12.")
+        self.assertEqual(clt.spend_summary(spend),
+                         "Diese Woche: DeepSeek 1,00 € · OpenRouter 0,00 € (geschätzt)")
+        spend.errors = {"OpenCode": "kaputt"}
+        self.assertTrue(clt.spend_summary(spend).endswith("(geschätzt, unvollständig)"))
+        spend.fx_stale = True
+        self.assertTrue(clt.spend_summary(spend).endswith(
+            "(geschätzt, unvollständig, Kurs veraltet)"))
+        spend.errors, spend.fx_stale = {}, False
+
+        no_rate = p.WeeklySpend(week_start=0, updated_at=0,
+                                usd={p.DEEPSEEK: 1.0, p.OPENROUTER: 0.0})
+        self.assertEqual(clt.spend_amount_text(no_rate), "1,00 $")
+        self.assertIn("ECB-Kurs nicht verfügbar", clt.spend_note(no_rate))
+        self.assertTrue(clt.spend_summary(no_rate).endswith(
+            "(geschätzt, ECB-Kurs fehlt)"))
+        self.assertEqual(clt.spend_summary(None), "Diese Woche: lädt …")
+        self.assertEqual(clt.spend_summary(None, "kaputt"), "Diese Woche: Fehler: kaputt")
+        tiny = p.WeeklySpend(week_start=0, updated_at=0,
+                             usd={p.DEEPSEEK: 0.001, p.OPENROUTER: 0.0})
+        self.assertEqual(clt.spend_amount_text(tiny), "< 0,01 $")
+
 
 class TimerTest(unittest.TestCase):
     """Takt: sekündlich nur bei offenem Fenster, sonst alle ACTIVITY_SCAN_SECONDS."""

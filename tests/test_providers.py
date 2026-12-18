@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -515,6 +515,405 @@ class DiscoverAndCacheTest(TempDirTest):
         legacy = [_account("claude")]
         p.restore_cache(legacy, path)
         self.assertEqual(legacy[0].limits[0].percent, 9.0)
+
+
+ECB_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<gesmes:Envelope xmlns:gesmes="http://www.gesmes.org/xml/2002-08-01"
+                 xmlns="http://www.gesmes.org/xml/2002-08-01">
+  <Cube>
+    <Cube time="2026-12-17">
+      <Cube currency="USD" rate="1.0711"/>
+      <Cube currency="CHF" rate="0.9310"/>
+    </Cube>
+  </Cube>
+</gesmes:Envelope>
+"""
+
+
+def _epoch_ms(dt):
+    return dt.timestamp() * 1000
+
+
+def _claude_line(model, message_id, ts, usage, kind="assistant"):
+    return json.dumps({
+        "type": kind, "timestamp": ts,
+        "message": {"id": message_id, "model": model, "usage": usage},
+    })
+
+
+class SpendMathTest(unittest.TestCase):
+    def test_week_bounds_monday_to_sunday_local(self):
+        start, end = p.week_bounds(datetime(2026, 12, 18, 9, 37))
+        self.assertEqual((start.weekday(), start.hour, start.minute, start.second), (0, 0, 0, 0))
+        self.assertEqual((start.date(), end.date()), (datetime(2026, 12, 14).date(),
+                                                     datetime(2026, 12, 21).date()))
+        self.assertEqual(p.week_start_timestamp(datetime(2026, 12, 20, 23, 59)), start.timestamp())
+        self.assertGreater(p.week_start_timestamp(datetime(2026, 12, 21, 0, 0)), start.timestamp())
+
+    def test_ecb_parse_and_conversion(self):
+        self.assertEqual(p.parse_ecb_usd_rate(ECB_XML), ("2026-12-17", 1.0711))
+        with self.assertRaises(ValueError):
+            p.parse_ecb_usd_rate(b"<Envelope/>")
+        with self.assertRaises(ValueError):
+            p.parse_ecb_usd_rate(b"kein xml")
+        spend = p.WeeklySpend(
+            week_start=0.0, updated_at=0.0,
+            usd={p.DEEPSEEK: 1.0711, p.OPENROUTER: 0.0}, usd_per_eur=1.0711,
+        )
+        self.assertAlmostEqual(spend.eur(p.DEEPSEEK), 1.0)
+        self.assertAlmostEqual(spend.total_eur(), 1.0)
+        no_rate = p.WeeklySpend(week_start=0.0, updated_at=0.0, usd={p.DEEPSEEK: 2.0})
+        self.assertIsNone(no_rate.total_eur())
+        self.assertIsNone(no_rate.eur(p.DEEPSEEK))
+
+    def test_fx_cache_stale_and_retry(self):
+        now = 1000.0
+        fetched = p._resolve_fx(now, None, lambda url, timeout: ECB_XML)
+        self.assertEqual((fetched["date"], fetched["usd_per_eur"]), ("2026-12-17", 1.0711))
+        self.assertEqual((fetched["fetched_at"], fetched["attempt_at"]), (now, now))
+
+        def no_network(*_args):
+            raise AssertionError("frischer Kurs darf nicht neu geladen werden")
+
+        fresh = p._resolve_fx(now + 60, fetched, no_network)
+        self.assertEqual((fresh["usd_per_eur"], fresh["stale"], fresh["error"]), (1.0711, False, None))
+
+        def offline(*_args):
+            raise OSError("offline")
+
+        stale = p._resolve_fx(now + p.FX_CACHE_SECONDS + 1, fetched, offline)
+        self.assertEqual((stale["usd_per_eur"], stale["date"]), (1.0711, "2026-12-17"))
+        self.assertTrue(stale["stale"])
+        self.assertIn("offline", stale["error"])
+        self.assertEqual(stale["fetched_at"], now)  # letzter erfolgreicher Abruf bleibt
+
+        retry = p._resolve_fx(now + p.FX_CACHE_SECONDS + 2, stale, no_network)
+        self.assertEqual((retry["usd_per_eur"], retry["stale"]), (1.0711, True))
+
+        without_rate = p._resolve_fx(now, None, offline)
+        self.assertIsNone(without_rate["usd_per_eur"])
+        self.assertFalse(without_rate["stale"])
+        self.assertIn("offline", without_rate["error"])
+
+    def test_price_catalog_and_usage_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "models.json"
+            path.write_text(json.dumps({
+                "deepseek": {"models": {"deepseek-flash": {"cost": {
+                    "input": 0.15, "output": 0.6, "cache_read": 0.003,
+                }}}},
+                "openrouter": {"models": {
+                    "vendor/model": {"cost": {
+                        "input": 0.1, "output": 0.2, "cache_read": 0.01, "cache_write": 0.3,
+                    }},
+                    "kaputt": {"cost": {"input": "x"}},
+                }},
+            }))
+            prices = p.load_price_catalog(path)
+        self.assertIsNone(p._lookup_price(prices, p.OPENROUTER, "kaputt"))
+        self.assertIsNone(p._lookup_price(prices, p.DEEPSEEK, "unbekannt"))
+        self.assertAlmostEqual(
+            p.usage_cost_usd((1_000_000, 1_000_000, 1_000_000, 1_000_000),
+                             p._lookup_price(prices, p.OPENROUTER, "vendor/model")),
+            0.1 + 0.2 + 0.01 + 0.3,
+        )
+        # Ohne Katalog gilt der eingebaute DeepSeek-Fallback
+        self.assertIsNotNone(p._lookup_price(p.load_price_catalog(Path("/nicht/da")),
+                                             p.DEEPSEEK, "deepseek-flash"))
+
+    def test_opencode_provider_map_and_parse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "opencode.json"
+            config.write_text(json.dumps({"providers": {
+                "favourite-models": {"name": "Favourite Models · OpenRouter",
+                                     "settings": {"baseURL": "https://openrouter.ai/api/v1",
+                                                  "apiKey": "wird ignoriert"}},
+                "custom-ds": {"settings": {"baseURL": "https://api.deepseek.com"}},
+                "opencode": {"name": "OpenCode"},
+            }}))
+            mapping = p.load_opencode_provider_map(config)
+        self.assertEqual(mapping["deepseek"], p.DEEPSEEK)
+        self.assertEqual(mapping["openrouter"], p.OPENROUTER)
+        self.assertEqual(mapping["favourite-models"], p.OPENROUTER)
+        self.assertEqual(mapping["custom-ds"], p.DEEPSEEK)
+        self.assertNotIn("opencode", mapping)
+
+        stats = {"models": [
+            {"model": {"id": "deepseek-flash", "providerID": "deepseek"}, "cost": 0.4},
+            {"model": {"id": "deepseek-v4-pro", "providerID": "deepseek"}, "cost": 0.2},
+            {"model": {"id": "x/y", "providerID": "openrouter"}, "cost": 0.1},
+            {"model": {"id": "model", "providerID": "favourite-models"}, "cost": 0.05},
+            {"model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode"}, "cost": 0.0},
+            {"model": {"id": "kaputt", "providerID": "openrouter"}, "cost": None},
+        ]}
+        costs, unpriced = p.parse_opencode_spend(stats, mapping)
+        self.assertAlmostEqual(costs[p.DEEPSEEK], 0.6)
+        self.assertAlmostEqual(costs[p.OPENROUTER], 0.15)
+        self.assertEqual(unpriced, ["OpenRouter · openrouter/kaputt"])
+        with self.assertRaises(ValueError):
+            p.parse_opencode_spend({"models": "x"}, mapping)
+
+    def test_opencode_stats_command_and_errors(self):
+        now = datetime(2026, 12, 18, 10, 0)  # Freitag -> 5 Tage ab Montag
+        proc = mock.Mock(returncode=0, stdout='{"models": []}', stderr="")
+        with mock.patch.object(p, "_find_optional_client", return_value="/bin/opencode"), \
+                mock.patch.object(p.subprocess, "run", return_value=proc) as run:
+            self.assertEqual(p._run_opencode_stats(now.timestamp()), {"models": []})
+        self.assertEqual(run.call_args.args[0][1:],
+                         ["stats", "--days", "5", "--json", "--cost", "--models"])
+        with mock.patch.object(p, "_find_optional_client", return_value=None):
+            self.assertIsNone(p._run_opencode_stats(now.timestamp()))
+        bad = mock.Mock(returncode=0, stdout="kein json", stderr="")
+        with mock.patch.object(p, "_find_optional_client", return_value="/bin/opencode"), \
+                mock.patch.object(p.subprocess, "run", return_value=bad):
+            with self.assertRaises(RuntimeError):
+                p._run_opencode_stats(now.timestamp())
+
+
+class ClaudeDshTokensTest(TempDirTest):
+    def test_dedup_week_filter_and_models(self):
+        path = self.dir / "proj" / "session.jsonl"
+        path.parent.mkdir()
+        usage = {"input_tokens": 100, "output_tokens": 50,
+                 "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 20}
+        path.write_text("\n".join([
+            _claude_line("deepseek-flash", "m1", "2026-12-17T22:24:29.267Z", usage),
+            _claude_line("deepseek-flash", "m1", "2026-12-17T22:24:29.498Z", usage),
+            _claude_line("claude-opus-5-5", "c1", "2026-12-17T22:24:29Z", usage),
+            _claude_line("deepseek-flash", "m2", "2026-12-13T22:00:00Z", usage),
+            _claude_line("deepseek/deepseek-v4-pro", "m3", "2026-12-16T12:00:00Z",
+                         {"input_tokens": 7, "output_tokens": 3}),
+            "{kaputt",
+        ]) + "\n")
+        start, end = p.week_bounds(datetime(2026, 12, 18, 9, 37))
+        os.utime(path, (start.timestamp() + 60, start.timestamp() + 60))
+        cache = {}
+        tokens = p.scan_claude_tokens(self.dir, start.timestamp(), end.timestamp(), cache)
+        self.assertEqual(tokens[(p.DEEPSEEK, "deepseek-flash")], [100, 50, 1000, 20])
+        self.assertEqual(tokens[(p.OPENROUTER, "deepseek/deepseek-v4-pro")], [7, 3, 0, 0])
+        self.assertEqual(len(tokens), 2)
+
+        # unverändert: Cache; danach Änderung -> neu gelesen
+        cache_entry = cache[("claude", str(path))]
+        path.write_text(path.read_text() + _claude_line(
+            "deepseek-flash", "m4", "2026-12-18T08:00:00Z",
+            {"input_tokens": 5, "output_tokens": 6}) + "\n")
+        os.utime(path, (start.timestamp() + 120, start.timestamp() + 120))
+        tokens = p.scan_claude_tokens(self.dir, start.timestamp(), end.timestamp(), cache)
+        self.assertNotEqual(cache[("claude", str(path))][0], cache_entry[0])
+        self.assertEqual(tokens[(p.DEEPSEEK, "deepseek-flash")], [105, 56, 1000, 20])
+
+    def test_slash_model_without_marker_text(self):
+        path = self.dir / "proj" / "openrouter.jsonl"
+        path.parent.mkdir()
+        path.write_text(_claude_line(
+            "z-ai/glm-5.3-flash", "r1", "2026-12-17T12:00:00Z",
+            {"input_tokens": 11, "output_tokens": 7},
+        ) + "\n")
+        start, end = p.week_bounds(datetime(2026, 12, 18, 9, 37))
+        os.utime(path, (start.timestamp() + 60, start.timestamp() + 60))
+        tokens = p.scan_claude_tokens(self.dir, start.timestamp(), end.timestamp())
+        self.assertEqual(tokens, {(p.OPENROUTER, "z-ai/glm-5.3-flash"): [11, 7, 0, 0]})
+
+
+class DshTokensTest(TempDirTest):
+    def dsh_events(self, start):
+        def event(provider, model, usage, ts, kind="assistant/message"):
+            return json.dumps({"type": kind, "time": ts, "data": {
+                "message": {"source": {"provider": provider, "model": model}},
+                "usage": usage,
+            }}).encode()
+        inside = _epoch_ms(start + timedelta(hours=12))
+        outside = _epoch_ms(start - timedelta(hours=1))
+        return b"\n".join([
+            event("deepseek-official", "deepseek-v4-flash",
+                  {"inputTokens": 1000, "outputTokens": 500, "cacheReadTokens": 200,
+                   "cacheWriteTokens": 0, "reasoningTokens": 300}, inside),
+            event("openrouter-glm", "z-ai/glm-5.3-flash",
+                  {"inputTokens": 10, "outputTokens": 20}, inside),
+            event("favoriten", "xiaomi/mimo-v2.6-pro",
+                  {"inputTokens": 1, "outputTokens": 2, "cacheReadTokens": 3}, inside),
+            event("deepseek-official", "deepseek-v4-flash",
+                  {"inputTokens": 999, "outputTokens": 999}, outside),
+            event("deepseek-official", "deepseek-v4-flash",
+                  {"inputTokens": 999, "outputTokens": 999}, inside, kind="user/message"),
+        ])
+
+    def test_parse_and_scan(self):
+        start, end = p.week_bounds(datetime(2026, 12, 18, 9, 37))
+        data = self.dsh_events(start)
+        tokens = p.parse_dsh_tokens(data, start.timestamp(), end.timestamp())
+        self.assertEqual(tokens[(p.DEEPSEEK, "deepseek-v4-flash")], [1000, 500, 200, 0])
+        self.assertEqual(tokens[(p.OPENROUTER, "z-ai/glm-5.3-flash")], [10, 20, 0, 0])
+        self.assertEqual(tokens[(p.OPENROUTER, "xiaomi/mimo-v2.6-pro")], [1, 2, 3, 0])
+
+        sessions = self.dir / "sessions" / "proj"
+        sessions.mkdir(parents=True)
+        path = sessions / "session.v4.jsonl.zstd"
+        path.write_bytes(b"ersatz")
+        os.utime(path, (start.timestamp() + 3600, start.timestamp() + 3600))
+        legacy = sessions / "session.jsonl.zstd"  # alte Generation darf nicht doppelt zählen
+        legacy.write_bytes(b"alt")
+        os.utime(legacy, (start.timestamp() + 7200, start.timestamp() + 7200))
+        errors = []
+        with mock.patch.object(p, "_read_zstd", return_value=data) as read:
+            tokens = p.scan_dsh_tokens(self.dir / "sessions", start.timestamp(),
+                                       end.timestamp(), errors=errors)
+        read.assert_called_once_with(path)
+        self.assertEqual((tokens[(p.DEEPSEEK, "deepseek-v4-flash")], errors),
+                         ([1000, 500, 200, 0], []))
+
+        with mock.patch.object(p, "_read_zstd", side_effect=RuntimeError("zstd fehlt")):
+            tokens = p.scan_dsh_tokens(self.dir / "sessions", start.timestamp(),
+                                       end.timestamp(), errors=errors)
+        self.assertEqual((tokens, errors), ({}, ["zstd fehlt"]))
+
+    def test_inherited_seed_prefix_is_ignored(self):
+        start, end = p.week_bounds(datetime(2026, 12, 18, 9, 37))
+        inside = _epoch_ms(start + timedelta(hours=12))
+
+        def assistant(seq, inp, outp):
+            return json.dumps({
+                "type": "assistant/message", "seq": seq, "time": inside,
+                "data": {
+                    "message": {"source": {"provider": "deepseek-official",
+                                           "model": "deepseek-v4-flash"}},
+                    "usage": {"inputTokens": inp, "outputTokens": outp},
+                },
+            })
+
+        def end_seed(seq, inherited):
+            data = {"inherited": True} if inherited else {}
+            return json.dumps({"type": "session/end-seed", "seq": seq,
+                               "time": inside, "data": data})
+        data = "\n".join([
+            json.dumps({"type": "session", "version": 4, "id": "child",
+                        "createdAt": inside, "isSeeded": True}),
+            assistant(0, 100, 10),          # vom Eltern-Elternteil geerbt
+            end_seed(1, True),              # kopierter älterer Marker
+            assistant(2, 200, 20),          # vom Elternlog geerbt
+            end_seed(3, True),              # tatsächliche Fork-Grenze
+            assistant(4, 7, 3),             # eigener Turn
+            end_seed(5, False),
+        ]).encode()
+        tokens = p.parse_dsh_tokens(data, start.timestamp(), end.timestamp())
+        self.assertEqual(tokens, {(p.DEEPSEEK, "deepseek-v4-flash"): [7, 3, 0, 0]})
+
+
+class WeeklySpendFetchTest(TempDirTest):
+    def make_fixture(self, now_dt):
+        start, end = p.week_bounds(now_dt)
+        config = self.dir / "opencode.json"
+        config.write_text(json.dumps({"providers": {
+            "favourite-models": {"settings": {"baseURL": "https://openrouter.ai/api/v1"}},
+        }}))
+        prices = self.dir / "prices.json"
+        prices.write_text(json.dumps({
+            "deepseek": {"models": {"deepseek-flash": {"cost": {
+                "input": 0.15, "output": 0.6, "cache_read": 0.003,
+            }}}},
+            "openrouter": {"models": {"z-ai/glm-5.3-flash": {"cost": {
+                "input": 0.1, "output": 0.2, "cache_read": 0.01,
+            }}}},
+        }))
+        projects = self.dir / "projects" / "proj"
+        projects.mkdir(parents=True)
+        claude_file = projects / "s.jsonl"
+        claude_file.write_text(_claude_line(
+            "deepseek-flash", "m1", "2026-12-17T22:24:29Z",
+            {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+             "cache_read_input_tokens": 1_000_000},
+        ) + "\n")
+        os.utime(claude_file, (start.timestamp() + 60, start.timestamp() + 60))
+        dsh_dir = self.dir / "dsh"
+        dsh_dir.mkdir()
+        dsh_file = dsh_dir / "session.jsonl"
+        dsh_file.write_text(json.dumps({
+            "type": "assistant/message",
+            "time": _epoch_ms(start + timedelta(hours=12)),
+            "data": {
+                "message": {"source": {"provider": "openrouter-glm",
+                                       "model": "z-ai/glm-5.3-flash"}},
+                "usage": {"inputTokens": 1_000_000, "outputTokens": 1_000_000,
+                          "cacheReadTokens": 1_000_000},
+            },
+        }) + "\n")
+        os.utime(dsh_file, (start.timestamp() + 120, start.timestamp() + 120))
+        cache = self.dir / "spend.json"
+        cache.write_text(json.dumps({"fx": {
+            "date": "2026-12-17", "usd_per_eur": 2.0,
+            "fetched_at": now_dt.timestamp() - 100,
+            "attempt_at": now_dt.timestamp() - 100,
+        }}))
+        stats = {"models": [
+            {"model": {"id": "deepseek-flash", "providerID": "deepseek"}, "cost": 0.5},
+            {"model": {"id": "glm", "providerID": "favourite-models"}, "cost": 0.25},
+        ]}
+        return {
+            "cache_path": cache, "opencode_config": config, "price_path": prices,
+            "claude_projects": self.dir / "projects", "dsh_sessions": dsh_dir,
+            "opencode_stats": stats,
+        }
+
+    def test_bundles_sources_converts_and_caches(self):
+        now_dt = datetime(2026, 12, 18, 10, 0)
+        fixture = self.make_fixture(now_dt)
+
+        def no_network(*_args):
+            raise AssertionError("frischer FX-Cache darf nicht geladen werden")
+
+        spend = p.fetch_weekly_spend(now_dt, fetcher=no_network, **fixture)
+        self.assertEqual(spend.week_start, p.week_bounds(now_dt)[0].timestamp())
+        self.assertAlmostEqual(spend.by_source["OpenCode"][p.DEEPSEEK], 0.5)
+        self.assertAlmostEqual(spend.by_source["OpenCode"][p.OPENROUTER], 0.25)
+        self.assertAlmostEqual(spend.by_source["claude-dsh"][p.DEEPSEEK], 0.15 + 0.6 + 0.003)
+        self.assertAlmostEqual(spend.by_source["dsh"][p.OPENROUTER], 0.1 + 0.2 + 0.01)
+        self.assertAlmostEqual(spend.usd[p.DEEPSEEK], 0.5 + 0.753)
+        self.assertAlmostEqual(spend.usd[p.OPENROUTER], 0.25 + 0.31)
+        self.assertEqual((spend.usd_per_eur, spend.fx_date, spend.fx_stale), (2.0, "2026-12-17", False))
+        self.assertAlmostEqual(spend.total_eur(), (0.5 + 0.753 + 0.25 + 0.31) / 2.0)
+        self.assertEqual((spend.errors, spend.unpriced), ({}, []))
+
+        cache = fixture["cache_path"]
+        p.save_spend(spend, cache)
+        restored = p.restore_spend(cache, now_dt)
+        self.assertIsNotNone(restored)
+        self.assertAlmostEqual(restored.usd[p.DEEPSEEK], spend.usd[p.DEEPSEEK])
+        self.assertAlmostEqual(restored.usd_per_eur, 2.0)
+        self.assertAlmostEqual(restored.by_source["dsh"][p.OPENROUTER], 0.31)
+        self.assertIsNone(p.restore_spend(cache, now_dt + timedelta(days=8)))
+
+    def test_partial_errors_and_unpriced(self):
+        now_dt = datetime(2026, 12, 18, 10, 0)
+        fixture = self.make_fixture(now_dt)
+        fixture["opencode_stats"] = {}
+        projects = self.dir / "projects" / "proj"
+        (projects / "unknown.jsonl").write_text(_claude_line(
+            "deepseek-unbekannt", "u1", "2026-12-17T22:24:29Z",
+            {"input_tokens": 10, "output_tokens": 5},
+        ) + "\n")
+        os.utime(projects / "unknown.jsonl", (fixture["cache_path"].stat().st_mtime,
+                                              fixture["cache_path"].stat().st_mtime))
+        spend = p.fetch_weekly_spend(now_dt, fetcher=lambda *_: ECB_XML, **fixture)
+        self.assertIn("OpenCode", spend.errors)
+        self.assertEqual(spend.by_source["OpenCode"], {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0})
+        self.assertIn(f"{p.DEEPSEEK} · deepseek-unbekannt", spend.unpriced)
+        self.assertAlmostEqual(spend.usd[p.DEEPSEEK], 0.753)  # andere Quellen zählen weiter
+
+    def test_missing_rate_falls_back_to_usd(self):
+        now_dt = datetime(2026, 12, 18, 10, 0)
+        fixture = self.make_fixture(now_dt)
+        fixture["cache_path"] = self.dir / "kein-cache.json"
+
+        def offline(*_args):
+            raise OSError("offline")
+
+        spend = p.fetch_weekly_spend(now_dt, fetcher=offline, **fixture)
+        self.assertIsNone(spend.usd_per_eur)
+        self.assertIn("offline", spend.fx_error)
+        self.assertAlmostEqual(spend.usd[p.DEEPSEEK], 0.5 + 0.753)
+        self.assertIn("offline", p.fetch_weekly_spend(
+            now_dt, fetcher=offline, **fixture).fx_error)
 
 
 if __name__ == "__main__":

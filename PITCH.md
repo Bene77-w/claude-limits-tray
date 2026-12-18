@@ -5,6 +5,9 @@
 Wer Claude- und ChatGPT/Codex-Abos intensiv nutzt, muss für die Frage „Wie viel ist
 noch übrig?" regelmäßig die Nutzungsseiten im Browser oder `/status` öffnen. Das
 unterbricht den Arbeitsfluss und passiert meist erst dann, wenn ein Limit schon greift.
+Zusätzlich fehlt ein Überblick, was die laufende Woche bei den DeepSeek- und
+OpenRouter-Zugängen über OpenCode, dsh und claude-dsh ungefähr gekostet hat, ohne
+dafür verschiedene Abrechnungsportale zu öffnen.
 
 ## Lösung
 
@@ -13,7 +16,9 @@ Das Symbol zeigt das gerade benutzte Abo (Buchstabe A = Anthropic/Claude, C = Co
 bei mehreren gleichzeitig das am stärksten ausgelastete; der Ring zeigt dessen
 5-Stunden-Limit (sonst das nächstlängere) und färbt sich orange ab 70 % bzw. rot ab 90 %,
 sobald irgendein Limit dieses Abos die Schwelle erreicht. Ein Linksklick öffnet ein kleines Fenster mit allen Abos: Plan, Limits, Prozent,
-Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
+Reset-Countdown und Reset-Uhrzeit. Dazu zeigt Fenster und Tooltip die geschätzten
+Ausgaben der laufenden Kalenderwoche (Mo–So) in Euro, gebündelt nach DeepSeek und
+OpenRouter. Kein Browser, kein Kontextwechsel.
 
 ## Funktionsumfang (Scope)
 
@@ -32,6 +37,15 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
 - Automatische Aktualisierung: 60 s bei offenem Fenster, sonst 5 min je Abo; Codex zusätzlich
   live aus den Sitzungsprotokollen
 - Cache je Abo in `~/.cache/claude-limits-tray/usage.json` — Werte sind nach Neustart sofort da
+- Wochenausgaben (Mo–So) in €, gebündelt nach DeepSeek und OpenRouter; Quellen OpenCode,
+  claude-dsh (Claude-Projektprotokolle) und dsh (komprimierte Sitzungen); Anzeige in
+  Fenster und Tooltip
+- Wochenausgaben sind geschätzt aus lokalen Nutzungsdaten und Listenpreisen
+  (`~/.cache/opencode/models.json` plus DeepSeek-/Free-Fallback), kein Provider-Billing;
+  unbekannte Modelle werden als Hinweis gemeldet statt geschätzt
+- Umrechnung mit ECB-Tageskurs (12 h gecacht, 10 min Retry, veralteter Kurs markiert,
+  sonst USD-Fallback); Quellen-, Preis- und FX-Fehler als Hinweise in der Oberfläche
+- Ausgaben-Cache `~/.cache/claude-limits-tray/spend.json`, nur für die aktuelle Kalenderwoche
 - Fehlerbehandlung: nicht angemeldet, Client fehlt, Zeitüberschreitung, Fehlermeldung des Clients
 - Einzelinstanz: ein zweiter Start öffnet nur das bestehende Fenster
 - Start/Stopp per `usage-tray start|stop|status` (kein Autostart), `--demo` und `--print`
@@ -42,6 +56,7 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
 
 - Windows/macOS (reine Linux-/X11-Umsetzung, getestet unter Cinnamon)
 - Eigene Token-Erneuerung — abgelaufene Tokens erneuern Claude Code bzw. Codex selbst
+- Exakte Provider-Abrechnung oder Verbrauch außerhalb von OpenCode, Claude-Projekten und dsh
 - Verlaufsdiagramme, Benachrichtigungen bei Schwellwerten
 - Mehrere Claude-Logins gleichzeitig (es zählt der aktuelle Claude-Code-Login)
 - Schreiben von Einstellungen in die Claude- oder Codex-Konfiguration
@@ -50,14 +65,15 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
 
 | Datei | Zeilen | Zweck |
 |---|---:|---|
-| `~/claude-limits-tray/claude_limits_tray.py` | 927 | Tray-Item, Menü, Fenster |
-| `~/claude-limits-tray/providers.py` | 722 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache |
+| `~/claude-limits-tray/claude_limits_tray.py` | 1108 | Tray-Item, Menü, Fenster, Ausgabenanzeige |
+| `~/claude-limits-tray/providers.py` | 1545 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/FX/Preise |
 | `~/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
 | `~/claude-limits-tray/usage-tray` | — | Befehl `start`/`stop`/`status` (findet die Instanz über D-Bus) |
 | `~/claude-limits-tray/install.sh` / `uninstall.sh` | — | Befehl `usage-tray` einrichten bzw. entfernen |
 | `~/.local/bin/usage-tray` | — | Symlink auf `usage-tray` (installiert) |
 | `~/.cache/claude-limits-tray/usage.json` | — | Laufzeit-Cache der letzten Werte |
+| `~/.cache/claude-limits-tray/spend.json` | — | Laufzeit-Cache der Wochenausgaben und des ECB-Kurses |
 | `~/.cache/claude-limits-tray/tray.log` | — | Ausgaben des letzten `usage-tray start` |
 
 ## Technik
@@ -72,8 +88,16 @@ Reset-Countdown und Reset-Uhrzeit. Kein Browser, kein Kontextwechsel.
   `CODEX_HOME` des Profils; Live-Werte und Aktivität aus
   `<profil>/sessions/**/rollout-*.jsonl`
 - Aktivität Claude: Sitzungen in `~/.claude/projects/` mit Claude-Modell (claude-dsh zählt nicht)
-- Die App liest und sendet keine Tokens und stellt selbst keine Netzwerkanfragen;
-  Anmeldung und Token-Erneuerung bleiben bei Claude Code bzw. Codex
+- Datenquelle Wochenausgaben: `opencode stats --days N --json --cost --models` für die
+  Kalenderwoche (Custom-Provider über Name/baseURL in `~/.config/opencode/opencode.json`
+  zugeordnet, API-Keys ignoriert); Assistant-Usage aus `~/.claude/projects/**/*.jsonl`
+  dedupliziert nach `message.id`; `assistant/message` aus
+  `~/.dsh/sessions/**/*.jsonl.zstd` via `zstd -dc` (je Sitzung nur die neueste
+  Formatgeneration, geerbte Fork-Prefixes vor `session/end-seed` ignoriert); Preise aus
+  lokalem OpenCode-Modellcache
+- Die App hält und sendet keine Login-Tokens; Anmeldung und Token-Erneuerung bleiben bei
+  Claude Code bzw. Codex. Einzige eigene Netzwerkanfrage ist der ECB-Tageskurs
+  (`eurofxref-daily.xml`, höchstens alle 12 h); Ausgaben selbst werden lokal geschätzt
 - Aufbau: `providers.py` (Daten, ohne GTK) und `claude_limits_tray.py` (Oberfläche)
 - Abruf läuft in einem Hintergrund-Thread, die Oberfläche bleibt bedienbar
 - Fenster ist rahmenlos, abgerundet, öffnet neben dem Mauszeiger innerhalb der
@@ -95,6 +119,12 @@ alle 5 min vollständig gescannt (Branch `usage-tray-cli`, Review-Anker `b020e9a
 Gemessen über 120 s bei geschlossenem Fenster (b020e9a → 6e608a0): Kontextwechsel
 126 → 33, CPU-Ticks 16 → 10, RAM unverändert ~61 MB; Scan 8,3 → 2,8 ms. Final
 Review abgenommen (`docs/reviews/usage-tray-cli/`); 44 Unit-Tests.
+
+18.12.2026: Wochenausgaben (Mo–So) in € nach DeepSeek/OpenRouter aus OpenCode,
+claude-dsh und dsh ergänzt, mit ECB-Kurs, Preis-Fallback, Cache und Fehlerhinweisen
+(Branch `feature/wochenausgaben`, Ausgangscommit `8611732`). Review-Befunde zu
+dsh-Formatgenerationen und geerbten Fork-Prefixes behoben; 62 Unit-Tests; live mit
+lokalen Daten geprüft (Woche ~1,45 € geschätzt aus 1,55 USD).
 
 ## Nächste Schritte (optional)
 
