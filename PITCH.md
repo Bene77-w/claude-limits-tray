@@ -65,7 +65,7 @@ OpenRouter. Kein Browser, kein Kontextwechsel.
 
 | Datei | Zeilen | Zweck |
 |---|---:|---|
-| `~/claude-limits-tray/claude_limits_tray.py` | 1085 | Tray-Item, Menü, Fenster, Ausgabenanzeige |
+| `~/claude-limits-tray/claude_limits_tray.py` | 1156 | Tray-Item, Menü, Fenster, Ausgabenanzeige |
 | `~/claude-limits-tray/providers.py` | 1545 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/FX/Preise |
 | `~/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |

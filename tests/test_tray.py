@@ -67,13 +67,28 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(clt.spend_amount_text(spend), "1,00 €")
         self.assertEqual(clt.spend_amount_text(spend, p.DEEPSEEK), "1,00 €")
         self.assertEqual(clt.spend_amount_text(spend, p.OPENROUTER), "0,00 €")
-        self.assertEqual(clt.spend_fraction(spend, p.DEEPSEEK), 1.0)
-        self.assertEqual(clt.spend_fraction(spend, p.OPENROUTER), 0.0)
+        self.assertEqual(clt.SPEND_MAX_EUR, 3.50)
+        self.assertEqual(clt.spend_bar_fractions(spend),
+                         {p.DEEPSEEK: 1.0 / 3.50, p.OPENROUTER: 0.0})
         mixed = p.WeeklySpend(week_start=0, updated_at=0,
-                              usd={p.DEEPSEEK: 0.75, p.OPENROUTER: 0.25})
-        self.assertEqual(clt.spend_fraction(mixed, p.DEEPSEEK), 0.75)
-        self.assertEqual(clt.spend_fraction(mixed, p.OPENROUTER), 0.25)
-        self.assertEqual(clt.spend_fraction(None, p.DEEPSEEK), 0.0)
+                              usd={p.DEEPSEEK: 1.75, p.OPENROUTER: 0.35},
+                              usd_per_eur=1.0)
+        fractions = clt.spend_bar_fractions(mixed)
+        self.assertAlmostEqual(fractions[p.DEEPSEEK], 0.5)
+        self.assertAlmostEqual(fractions[p.OPENROUTER], 0.1)
+        self.assertAlmostEqual(sum(fractions.values()), 0.6)
+        over = p.WeeklySpend(week_start=0, updated_at=0,
+                             usd={p.DEEPSEEK: 3.0, p.OPENROUTER: 1.0},
+                             usd_per_eur=1.0)
+        fractions = clt.spend_bar_fractions(over)
+        self.assertAlmostEqual(sum(fractions.values()), 1.0)
+        self.assertAlmostEqual(fractions[p.DEEPSEEK], 0.75)
+        self.assertAlmostEqual(fractions[p.OPENROUTER], 0.25)
+        self.assertEqual(clt.spend_bar_fractions(None),
+                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0})
+        self.assertEqual(clt.spend_bar_fractions(
+            p.WeeklySpend(week_start=0, updated_at=0)),
+            {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0})
         self.assertEqual(clt.spend_summary(spend),
                          "Wochenausgabe: DeepSeek 1,00 € · OpenRouter 0,00 €")
         spend.errors = {"OpenCode": "kaputt"}
@@ -95,8 +110,6 @@ class PresentationTest(unittest.TestCase):
 
         self.assertEqual(set(clt.SPEND_RGB), {p.DEEPSEEK, p.OPENROUTER})
         self.assertNotEqual(clt.SPEND_RGB[p.DEEPSEEK], clt.SPEND_RGB[p.OPENROUTER])
-        self.assertIn("progressbar.spend-deepseek progress", clt.CSS)
-        self.assertIn("progressbar.spend-openrouter progress", clt.CSS)
         self.assertNotIn("geschätzt", clt.spend_summary(spend))
         self.assertNotIn("Kurs vom", clt.CSS)
 

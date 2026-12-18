@@ -52,6 +52,7 @@ UI_REFRESH_SECONDS = 60     # Aktualisierung bei offenem Fenster
 ACTIVITY_SCAN_SECONDS = 10  # wie oft geprüft wird, welches Abo gerade benutzt wird
 SPEND_REFRESH_SECONDS = 300 # Wochenausgaben: OpenCode-Abfrage und Protokolle scannen
 SPEND_RETRY_SECONDS = 60    # nach einem unerwarteten Gesamtfehler
+SPEND_MAX_EUR = 3.50        # Füllgrenze des gemeinsamen Wochenausgaben-Balkens
 
 FONT_PATHS = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -235,14 +236,32 @@ def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> 
     return f"Wochenausgabe: {values}{suffix}"
 
 
-def spend_fraction(spend: WeeklySpend | None, provider: str) -> float:
-    """Anteil eines Anbieters an der Wochenausgabe für die Balkenfüllung (0..1)."""
+def spend_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
+    """Füllbreiten (0..1) für den gemeinsamen Balken bis SPEND_MAX_EUR.
+
+    Die Summe der Anbieteranteile entspricht der Gesamtausgabe geteilt durch
+    das Maximum (bei Überschreitung auf 1 begrenzt).
+    """
+    fractions = {provider: 0.0 for provider in providers.SPEND_PROVIDERS}
     if spend is None:
-        return 0.0
-    total = spend.total_usd()
+        return fractions
+    if spend.usd_per_eur:
+        amounts = {
+            provider: spend.usd.get(provider, 0.0) / spend.usd_per_eur
+            for provider in providers.SPEND_PROVIDERS
+        }
+    else:
+        amounts = {
+            provider: spend.usd.get(provider, 0.0)
+            for provider in providers.SPEND_PROVIDERS
+        }
+    total = sum(max(0.0, value) for value in amounts.values())
     if total <= 0:
-        return 0.0
-    return min(max(spend.usd.get(provider, 0.0) / total, 0.0), 1.0)
+        return fractions
+    visible = min(total / SPEND_MAX_EUR, 1.0)
+    for provider in providers.SPEND_PROVIDERS:
+        fractions[provider] = visible * max(amounts[provider], 0.0) / total
+    return fractions
 
 
 # ------------------------------------------------------------------ Tray (SNI)
@@ -477,6 +496,7 @@ window.limits-card {
 .limit-name { font-weight: 600; }
 .limit-value { font-weight: bold; font-size: 1.15em; }
 .limit-reset { opacity: 0.65; font-size: 0.85em; }
+.spend-legend { font-size: 0.85em; opacity: 0.85; }
 .footer { opacity: 0.6; font-size: 0.8em; }
 .hint { opacity: 0.75; font-size: 0.85em; }
 progressbar trough { min-height: 8px; border-radius: 4px; }
@@ -484,9 +504,6 @@ progressbar progress { min-height: 8px; border-radius: 4px; }
 """ + "".join(
     f"progressbar.{name} progress {{ background-color: #{r:02x}{g:02x}{b:02x}; }}\n"
     for name, (r, g, b) in LEVEL_RGB.items()
-) + "".join(
-    f"progressbar.spend-{provider.lower()} progress {{ background-color: #{r:02x}{g:02x}{b:02x}; }}\n"
-    for provider, (r, g, b) in SPEND_RGB.items()
 )
 
 
@@ -496,6 +513,51 @@ def _label(text="", css=None, xalign=0.0) -> Gtk.Label:
     if css:
         label.get_style_context().add_class(css)
     return label
+
+
+class SpendBar(Gtk.DrawingArea):
+    """Gemeinsamer Balken für DeepSeek- und OpenRouter-Anteile."""
+
+    def __init__(self, fractions: dict[str, float] | None = None):
+        super().__init__()
+        self.fractions = dict(fractions or {})
+        self.set_size_request(-1, 8)
+        self.set_hexpand(True)
+        self.connect("draw", self._on_draw)
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = alloc.width, alloc.height
+        if w <= 0 or h <= 0:
+            return False
+        radius = min(h / 2.0, 4.0)
+        cr.new_sub_path()
+        cr.arc(w - radius, radius, radius, -math.pi / 2, 0)
+        cr.arc(w - radius, h - radius, radius, 0, math.pi / 2)
+        cr.arc(radius, h - radius, radius, math.pi / 2, math.pi)
+        cr.arc(radius, radius, radius, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.save()
+        cr.clip()
+        ok, fg = widget.get_style_context().lookup_color("theme_fg_color")
+        if not ok:
+            fg = Gdk.RGBA()
+            fg.parse("#888888")
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.14)
+        cr.paint()
+        x = 0.0
+        for provider in providers.SPEND_PROVIDERS:
+            fraction = self.fractions.get(provider, 0.0)
+            if fraction <= 0:
+                continue
+            width = w * min(fraction, 1.0)
+            r, g, b = SPEND_RGB[provider]
+            cr.set_source_rgba(r / 255.0, g / 255.0, b / 255.0, 1.0)
+            cr.rectangle(x, 0, width, h)
+            cr.fill()
+            x += width
+        cr.restore()
+        return False
 
 
 class LimitsApp:
@@ -606,20 +668,29 @@ class LimitsApp:
         for child in box.get_children():
             box.remove(child)
         spend = self.spend
-        for provider in providers.SPEND_PROVIDERS:
-            block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            block.pack_start(_label(provider, "account-title"), False, False, 0)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            top.pack_start(_label("Wochenausgabe", "limit-name"), True, True, 0)
-            value = (spend_amount_text(spend, provider) if spend is not None
-                     else ("—" if self._spend_error else "lädt …"))
-            top.pack_end(_label(value, "limit-value", 1.0), False, False, 0)
-            block.pack_start(top, False, False, 0)
-            bar = Gtk.ProgressBar()
-            bar.set_fraction(spend_fraction(spend, provider))
-            bar.get_style_context().add_class(f"spend-{provider.lower()}")
-            block.pack_start(bar, False, False, 0)
-            box.pack_start(block, False, False, 0)
+        block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top.pack_start(_label("Wochenausgabe", "limit-name"), True, True, 0)
+        value = (spend_amount_text(spend) if spend is not None
+                 else ("—" if self._spend_error else "lädt …"))
+        top.pack_end(_label(value, "limit-value", 1.0), False, False, 0)
+        block.pack_start(top, False, False, 0)
+        bar = SpendBar(spend_bar_fractions(spend))
+        bar.set_tooltip_text(f"Maximum: {_money_eur(SPEND_MAX_EUR)}")
+        block.pack_start(bar, False, False, 0)
+        if spend is not None:
+            legend = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            for provider in providers.SPEND_PROVIDERS:
+                r, g, b = SPEND_RGB[provider]
+                item = _label(css="spend-legend")
+                item.set_markup(
+                    f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span> '
+                    f"{GLib.markup_escape_text(provider)} "
+                    f"{GLib.markup_escape_text(spend_amount_text(spend, provider))}"
+                )
+                legend.pack_start(item, True, True, 0)
+            block.pack_start(legend, False, False, 0)
+        box.pack_start(block, False, False, 0)
         details = []
         if spend is not None:
             details.extend(f"{source}: {message}" for source, message in spend.errors.items())
