@@ -1,9 +1,10 @@
-"""Datenquellen der Tray-App: Claude- und Codex-Abos.
+"""Datenquellen der Tray-App: Claude- und Codex-Limits sowie Wochenausgaben.
 
-Ohne GTK/D-Bus, damit Abruf, Aktivitätserkennung und Auswahl testbar bleiben.
-Die Limits kommen über die offiziellen Schnittstellen der Clients: Claude Code
-(`get_usage` im stream-json-Modus) und `codex app-server`
-(`account/rateLimits/read`). Die App liest und sendet selbst keine Tokens.
+Ohne GTK/D-Bus, damit Abruf, Aktivitätserkennung, Auswahl und Ausgaben testbar
+bleiben. Die Limits kommen über die offiziellen Schnittstellen der Clients:
+Claude Code (`get_usage` im stream-json-Modus) und `codex app-server`
+(`account/rateLimits/read`). Die App liest und sendet selbst keine Tokens;
+für die geschätzten Wochenausgaben fragt sie nur den ECB-Tageskurs ab.
 """
 
 from __future__ import annotations
@@ -16,17 +17,32 @@ import shutil
 import signal
 import subprocess
 import time
-from dataclasses import dataclass
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOME = Path.home()
 CLAUDE_CREDENTIALS = HOME / ".claude" / ".credentials.json"
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
+OPENCODE_CONFIG = HOME / ".config" / "opencode" / "opencode.json"
+PRICE_CACHE = HOME / ".cache" / "opencode" / "models.json"
+DSH_SESSIONS = HOME / ".dsh" / "sessions"
 CACHE_FILE = HOME / ".cache" / "claude-limits-tray" / "usage.json"
+SPEND_CACHE_FILE = HOME / ".cache" / "claude-limits-tray" / "spend.json"
+ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
 CLIENT_NAME = "claude-limits-tray"
 CLIENT_VERSION = "1.3"
 FETCH_TIMEOUT = 30.0            # Start des Clients plus Abfrage
+FX_TIMEOUT = 10.0
+FX_CACHE_SECONDS = 12 * 3600    # ECB veröffentlicht den Tageskurs werktags
+FX_RETRY_SECONDS = 10 * 60      # nach einem Fehlschlag nicht sofort erneut fragen
+
+DEEPSEEK = "DeepSeek"
+OPENROUTER = "OpenRouter"
+SPEND_PROVIDERS = (DEEPSEEK, OPENROUTER)
+SPEND_SOURCES = ("OpenCode", "claude-dsh", "dsh")
 
 ACTIVE_SECONDS = 600            # so lange gilt ein Abo nach der letzten Nutzung als "in Benutzung"
 NETWORK_RETRY_SECONDS = 60      # offline oder Client antwortet nicht rechtzeitig
@@ -55,6 +71,36 @@ class Limit:
     label: str
     percent: float
     resets_at: datetime | None
+
+
+@dataclass
+class WeeklySpend:
+    """Geschätzte Ausgaben der laufenden Kalenderwoche (Mo–So), gebündelt nach Anbieter."""
+
+    week_start: float
+    updated_at: float
+    usd: dict[str, float] = field(default_factory=lambda: {name: 0.0 for name in SPEND_PROVIDERS})
+    by_source: dict[str, dict[str, float]] = field(default_factory=dict)
+    usd_per_eur: float | None = None
+    fx_date: str | None = None
+    fx_fetched_at: float | None = None
+    fx_attempt_at: float | None = None
+    fx_stale: bool = False
+    fx_error: str | None = None
+    errors: dict[str, str] = field(default_factory=dict)
+    unpriced: list[str] = field(default_factory=list)
+
+    def total_usd(self) -> float:
+        return sum(self.usd.get(name, 0.0) for name in SPEND_PROVIDERS)
+
+    def eur(self, provider: str | None = None) -> float | None:
+        if not self.usd_per_eur:
+            return None
+        usd = self.total_usd() if provider is None else self.usd.get(provider, 0.0)
+        return usd / self.usd_per_eur
+
+    def total_eur(self) -> float | None:
+        return self.eur()
 
 
 class AuthError(RuntimeError):
@@ -117,10 +163,14 @@ def short_label(label: str) -> str:
     )
 
 
-def _find_client(name: str) -> str:
+def _find_optional_client(name: str) -> str | None:
     """Pfad des Clients; ~/.local/bin auch dann, wenn es im PATH der Sitzung fehlt."""
     path = os.pathsep.join(filter(None, (os.environ.get("PATH"), str(HOME / ".local" / "bin"))))
-    exe = shutil.which(name, path=path)
+    return shutil.which(name, path=path)
+
+
+def _find_client(name: str) -> str:
+    exe = _find_optional_client(name)
     if exe is None:
         raise RuntimeError(f"`{name}` nicht gefunden – ist der Client installiert?")
     return exe
@@ -626,6 +676,793 @@ def choose_account(accounts: list[Account], now: float) -> Account | None:
     return with_data[0] if with_data else None
 
 
+# ------------------------------------------------------------------ Ausgaben
+
+
+DEFAULT_PRICES = {
+    # USD je Million Tokens, Fallback wenn der OpenCode-Modellcache fehlt
+    DEEPSEEK: {
+        "deepseek-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003},
+        "deepseek-v4-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003},
+        "deepseek-v4-flash-vision-exp": {"input": 0.15, "output": 0.6, "cache_read": 0.003},
+        "deepseek-v4-pro": {"input": 0.66, "output": 1.98, "cache_read": 0.022},
+    },
+    OPENROUTER: {
+        "openrouter/free": {"input": 0.0, "output": 0.0},
+    },
+}
+
+
+def _short_text(value, limit: int = 140) -> str:
+    text = " ".join(str(value).split())
+    return (text or type(value).__name__)[:limit]
+
+
+def _load_json(path: Path):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_json(path: Path, payload):
+    tmp = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False))
+        os.replace(tmp, path)  # atomar: nie eine halb geschriebene Datei
+    except OSError:
+        pass
+
+
+def _local_naive(now=None) -> datetime:
+    if now is None:
+        return datetime.now()
+    if isinstance(now, (int, float)):
+        return datetime.fromtimestamp(now)
+    if isinstance(now, datetime):
+        if now.tzinfo is None:
+            return now
+        return datetime.fromtimestamp(now.timestamp())
+    raise TypeError("now muss ein Zeitstempel oder datetime sein")
+
+
+def week_bounds(now=None) -> tuple[datetime, datetime]:
+    """Lokale Kalenderwoche: Montag 00:00 bis Montag 00:00 der Folgewoche."""
+    local = _local_naive(now)
+    monday = (local - timedelta(days=local.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return monday.astimezone(), (monday + timedelta(days=7)).astimezone()
+
+
+def week_start_timestamp(now=None) -> float:
+    return week_bounds(now)[0].timestamp()
+
+
+# --- Wechselkurs (ECB) ------------------------------------------------------
+
+
+def parse_ecb_usd_rate(xml_data) -> tuple[str, float]:
+    """(Datum, USD je EUR) aus der täglichen ECB-Referenzkursliste."""
+    try:
+        root = ET.fromstring(xml_data)
+    except ET.ParseError as exc:
+        raise ValueError("ECB-Kurs nicht lesbar.") from exc
+    for cube in root.iter():
+        if not cube.tag.endswith("Cube"):
+            continue
+        date = cube.attrib.get("time")
+        if not date:
+            continue
+        for child in cube:
+            if not child.tag.endswith("Cube") or child.attrib.get("currency") != "USD":
+                continue
+            try:
+                rate = float(child.attrib["rate"])
+            except (KeyError, TypeError, ValueError):
+                break
+            if rate > 0:
+                return date, rate
+            break
+    raise ValueError("ECB-Antwort enthält keinen USD-Kurs.")
+
+
+def _fetch_url(url: str, timeout: float) -> bytes:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"{CLIENT_NAME}/{CLIENT_VERSION}"}
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def _resolve_fx(now: float, previous: dict | None, fetcher=None) -> dict:
+    """ECB-Kurs aus dem Cache nutzen oder höchstens alle FX_CACHE_SECONDS holen.
+
+    Ohne aktuellen Kurs bleibt der zuletzt gespeicherte erhalten (als veraltet
+    markiert). Schlägt der Abruf fehl, wird FX_RETRY_SECONDS gewartet.
+    """
+    rate = date = fetched_at = attempt_at = None
+    error = None
+    stale = False
+    if isinstance(previous, dict):
+        raw_rate = previous.get("usd_per_eur")
+        if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and raw_rate > 0:
+            rate = float(raw_rate)
+        if isinstance(previous.get("date"), str):
+            date = previous["date"]
+        for key in ("fetched_at", "attempt_at"):
+            value = previous.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if key == "fetched_at":
+                    fetched_at = float(value)
+                else:
+                    attempt_at = float(value)
+        if isinstance(previous.get("error"), str):
+            error = previous["error"]
+        stale = bool(previous.get("stale")) and rate is not None
+    if rate is not None and fetched_at is not None and now - fetched_at < FX_CACHE_SECONDS:
+        return {"date": date, "usd_per_eur": rate, "fetched_at": fetched_at,
+                "attempt_at": attempt_at, "stale": False, "error": None}
+    waiting = attempt_at is not None and now - attempt_at < FX_RETRY_SECONDS and bool(error)
+    if waiting:
+        stale = rate is not None
+    else:
+        attempt_at = now
+        fetch = _fetch_url if fetcher is None else fetcher
+        try:
+            date, rate = parse_ecb_usd_rate(fetch(ECB_URL, FX_TIMEOUT))
+        except Exception as exc:  # noqa: BLE001 - Beträge bleiben auch ohne Kurs nutzbar
+            error = _short_text(exc) or "ECB-Kurs nicht verfügbar"
+            stale = rate is not None
+        else:
+            fetched_at = attempt_at = now
+            error = None
+            stale = False
+    return {"date": date, "usd_per_eur": rate, "fetched_at": fetched_at,
+            "attempt_at": attempt_at, "stale": stale, "error": error}
+
+
+# --- Modellpreise -----------------------------------------------------------
+
+
+def _price_from_cost(cost) -> dict | None:
+    if not isinstance(cost, dict):
+        return None
+    price = {}
+    for key in ("input", "output", "cache_read", "cache_write"):
+        value = cost.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            price[key] = float(value)
+    return price if "input" in price and "output" in price else None
+
+
+def load_price_catalog(path: Path | None = None) -> dict[str, dict[str, dict]]:
+    """Preise (USD je Million Tokens) aus dem lokalen OpenCode-Modellcache."""
+    prices = {
+        provider: {model: dict(cost) for model, cost in models.items()}
+        for provider, models in DEFAULT_PRICES.items()
+    }
+    data = _load_json(PRICE_CACHE if path is None else Path(path))
+    if data is None:
+        return prices
+    for provider_id, provider_data in data.items():
+        models = provider_data.get("models") if isinstance(provider_data, dict) else None
+        if not isinstance(models, dict):
+            continue
+        provider_key = str(provider_id).strip().lower()
+        if "openrouter" in provider_key:
+            provider_key = OPENROUTER
+        elif "deepseek" in provider_key:
+            provider_key = DEEPSEEK
+        target = prices.setdefault(provider_key, {})
+        for model_id, model_data in models.items():
+            cost = _price_from_cost(model_data.get("cost") if isinstance(model_data, dict) else None)
+            if cost:
+                target[str(model_id)] = cost
+    return prices
+
+
+def _lookup_price(prices: dict, provider: str, model: str) -> dict | None:
+    return (prices.get(provider) or {}).get(model)
+
+
+def usage_cost_usd(usage, price: dict) -> float:
+    """USD-Kosten aus (input, output, cache_read, cache_write) und Listenpreis.
+
+    `reasoning` ist in Modellkatalogen ein Output-Preis und in den Protokollen
+    ein Teil von output – er wird daher nicht zusätzlich berechnet.
+    """
+    input_rate = price.get("input", 0.0)
+    output_rate = price.get("output", 0.0)
+    cache_read_rate = price.get("cache_read", input_rate)
+    cache_write_rate = price.get("cache_write", input_rate)
+    inp, outp, cache_read, cache_write = usage
+    return (
+        inp * input_rate + outp * output_rate
+        + cache_read * cache_read_rate + cache_write * cache_write_rate
+    ) / 1_000_000
+
+
+# --- OpenCode ---------------------------------------------------------------
+
+
+def load_opencode_provider_map(path: Path | None = None) -> dict[str, str]:
+    """Provider-IDs den beiden Anbietern zuordnen.
+
+    Liest aus der OpenCode-Konfiguration nur Namen und Basis-URLs, um
+    eigene OpenRouter-/DeepSeek-Provider zu erkennen; andere Felder
+    (insbesondere API-Keys) werden weder gespeichert noch verwendet.
+    """
+    mapping = {"deepseek": DEEPSEEK, "openrouter": OPENROUTER}
+    data = _load_json(OPENCODE_CONFIG if path is None else Path(path))
+    if data is None:
+        return mapping
+    for section in ("providers", "provider"):
+        providers = data.get(section)
+        if not isinstance(providers, dict):
+            continue
+        for provider_id, config in providers.items():
+            if not isinstance(config, dict) or provider_id in mapping:
+                continue
+            settings = config.get("settings") if isinstance(config.get("settings"), dict) else {}
+            options = config.get("options") if isinstance(config.get("options"), dict) else {}
+            urls = [
+                settings.get("baseURL"), settings.get("baseUrl"),
+                options.get("baseURL"), options.get("baseUrl"),
+                config.get("baseURL"), config.get("baseUrl"),
+            ]
+            base_text = " ".join(str(u).lower() for u in urls if isinstance(u, str))
+            name = str(config.get("name") or "").lower()
+            if "openrouter" in base_text or "openrouter" in name:
+                mapping[str(provider_id)] = OPENROUTER
+            elif "deepseek" in base_text or "deepseek" in name:
+                mapping[str(provider_id)] = DEEPSEEK
+    return mapping
+
+
+def _run_opencode_stats(now: float, env: dict | None = None):
+    """`opencode stats` für die laufende Kalenderwoche; None ohne OpenCode-CLI."""
+    executable = _find_optional_client("opencode")
+    if executable is None:
+        return None
+    days = datetime.fromtimestamp(now).weekday() + 1  # --days N beginnt N-1 Tage vor heute
+    try:
+        proc = subprocess.run(
+            [executable, "stats", "--days", str(days), "--json", "--cost", "--models"],
+            capture_output=True, text=True, timeout=FETCH_TIMEOUT, cwd=HOME, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        raise NetworkError("opencode stats antwortet nicht (Zeitüberschreitung).") from None
+    except OSError as exc:
+        raise RuntimeError(f"opencode stats ließ sich nicht starten: {type(exc).__name__}") from None
+    if proc.returncode != 0:
+        raise RuntimeError(f"opencode stats fehlgeschlagen (Exit {proc.returncode}).")
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        raise RuntimeError("opencode stats lieferte keine gültige Antwort.") from None
+    if not isinstance(data, dict):
+        raise RuntimeError("opencode stats lieferte keine gültige Antwort.")
+    return data
+
+
+def parse_opencode_spend(data, provider_map: dict[str, str] | None = None) -> tuple[dict[str, float], list[str]]:
+    costs = {name: 0.0 for name in SPEND_PROVIDERS}
+    unpriced: list[str] = []
+    if not isinstance(data, dict):
+        raise ValueError("opencode stats lieferte keine gültige Antwort.")
+    models = data.get("models")
+    if not isinstance(models, list):
+        raise ValueError("opencode stats lieferte keine Modelldaten.")
+    mapping = load_opencode_provider_map() if provider_map is None else provider_map
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("model") if isinstance(entry.get("model"), dict) else {}
+        provider_id = model.get("providerID")
+        if not isinstance(provider_id, str):
+            continue
+        provider = mapping.get(provider_id)
+        if provider is None:
+            continue
+        cost = entry.get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+            costs[provider] += float(cost)
+        else:
+            unpriced.append(f"{provider} · {provider_id}/{model.get('id') or '?'}")
+    return costs, unpriced
+
+
+# --- Claude-Projekte (claude-dsh) -------------------------------------------
+
+
+def _token_count(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
+def _add_tokens(target: dict, key: tuple[str, str], usage):
+    entry = target.setdefault(key, [0, 0, 0, 0])
+    for index in range(4):
+        entry[index] += usage[index]
+
+
+def _merge_tokens(target: dict, source: dict):
+    for key, usage in source.items():
+        _add_tokens(target, key, usage)
+
+
+def _claude_provider(model: str) -> str | None:
+    name = model.strip().lower()
+    if not name or name.startswith("claude") or name == "<synthetic>":
+        return None
+    if "/" in name:
+        return OPENROUTER
+    if "deepseek" in name:
+        return DEEPSEEK
+    return None
+
+
+_CLAUDE_MODEL_RE = re.compile(rb'"model"\s*:\s*"([^"\\]*)"')
+
+
+def _has_spend_model(data: bytes) -> bool:
+    """Schneller Vorcheck: kommt in der Datei ein nicht-Claude-Modell vor?"""
+    for match in _CLAUDE_MODEL_RE.finditer(data):
+        model = match.group(1).strip().lower()
+        if model and not model.startswith(b"claude") and model != b"<synthetic>":
+            return True
+    return False
+
+
+def _parse_claude_tokens(data: bytes, week_start: float, week_end: float) -> dict:
+    if not _has_spend_model(data):
+        return {}
+    records = {}
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "assistant":
+            continue
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            continue
+        model = message.get("model")
+        usage = message.get("usage")
+        if not isinstance(model, str) or not isinstance(usage, dict):
+            continue
+        provider = _claude_provider(model)
+        if provider is None:
+            continue
+        timestamp = parse_reset(entry.get("timestamp"))
+        if timestamp is None:
+            continue
+        key = message.get("id") or entry.get("uuid")
+        if not isinstance(key, str) or not key:
+            key = f"{timestamp.timestamp()}:{model}"
+        if key in records:
+            continue  # pro Antwort schreibt Claude Code mehrere Blöcke mit derselben usage
+        tokens = (
+            _token_count(usage.get("input_tokens")),
+            _token_count(usage.get("output_tokens")),
+            _token_count(usage.get("cache_read_input_tokens")),
+            _token_count(usage.get("cache_creation_input_tokens")),
+        )
+        records[key] = (timestamp.timestamp(), provider, model.strip(), tokens)
+    result = {}
+    for timestamp, provider, model, tokens in records.values():
+        if week_start <= timestamp < week_end:
+            _add_tokens(result, (provider, model), tokens)
+    return result
+
+
+def scan_claude_tokens(projects: Path, week_start: float, week_end: float,
+                       cache: dict | None = None) -> dict:
+    result = {}
+    projects = Path(projects)
+    if not projects.is_dir():
+        return result
+    try:
+        paths = sorted(projects.rglob("*.jsonl"))
+    except OSError:
+        return result
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_mtime < week_start:
+            continue
+        cache_key = ("claude", str(path))
+        cached = cache.get(cache_key) if cache is not None else None
+        if (cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size
+                and cached[2] == week_start):
+            _merge_tokens(result, cached[3])
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        per_file = _parse_claude_tokens(data, week_start, week_end)
+        if cache is not None:
+            cache[cache_key] = (stat.st_mtime_ns, stat.st_size, week_start, per_file)
+        _merge_tokens(result, per_file)
+    return result
+
+
+# --- dsh --------------------------------------------------------------------
+
+
+def _dsh_provider(provider: str, model: str = "") -> str | None:
+    name = provider.strip().lower()
+    if "openrouter" in name or "favorit" in name:
+        return OPENROUTER
+    if "deepseek" in name:
+        return DEEPSEEK
+    if "/" in model:  # eigene OpenRouter-Provider (z. B. favoriten) nutzen Vendor/Modell-IDs
+        return OPENROUTER
+    return None
+
+
+_DSH_LOG_RE = re.compile(r"^session(?:\.v([1-9][0-9]*))?\.jsonl(\.zstd)?$")
+
+
+def _select_dsh_logs(sessions: Path) -> list[Path]:
+    """Je Sitzungsordner nur die neueste Formatgeneration lesen.
+
+    dsh bewahrt ältere `session.jsonl(.zstd)`-Dateien neben migrierten
+    `session.vN.jsonl(.zstd)` auf; beide enthalten denselben Verlauf, daher
+    würde ein gemeinsames Einlesen die Kosten doppelt zählen.
+    """
+    try:
+        candidates = sorted(
+            set(sessions.rglob("*.jsonl.zstd")) | set(sessions.rglob("*.jsonl"))
+        )
+    except OSError:
+        return []
+    groups: dict[Path, list[Path]] = {}
+    for path in candidates:
+        groups.setdefault(path.parent, []).append(path)
+    selected = []
+    for files in groups.values():
+        ranked = []
+        for path in files:
+            match = _DSH_LOG_RE.match(path.name)
+            if match is None:
+                continue
+            version = int(match.group(1)) if match.group(1) else 0
+            # Bei gleicher Generation (z. B. manuell entpackt) zstd bevorzugen
+            ranked.append((version, 1 if match.group(2) else 0, path))
+        if ranked:
+            latest_version = max(version for version, _compressed, _path in ranked)
+            latest = [item for item in ranked if item[0] == latest_version]
+            latest.sort(key=lambda item: (item[1], item[2].name), reverse=True)
+            selected.append(latest[0][2])
+        else:
+            selected.extend(files)  # ungewöhnliche Dateinamen (z. B. Test-Fixtures)
+    return sorted(selected)
+
+
+def parse_dsh_tokens(data: bytes, week_start: float, week_end: float) -> dict:
+    result = {}
+    lines = data.splitlines()
+    cut = -1
+    for index, line in enumerate(lines):
+        if b"session/end-seed" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        event_data = event.get("data") if isinstance(event, dict) else None
+        if (isinstance(event, dict) and event.get("type") == "session/end-seed"
+                and isinstance(event_data, dict) and event_data.get("inherited") is True):
+            cut = index  # letzter Marker begrenzt den geerbten Fork-Prefix
+    for line in lines[cut + 1:]:
+        if b"assistant/message" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "assistant/message":
+            continue
+        time_value = event.get("time")
+        if isinstance(time_value, bool) or not isinstance(time_value, (int, float)):
+            continue
+        timestamp = _epoch_seconds(time_value)
+        if not (week_start <= timestamp < week_end):
+            continue
+        event_data = event.get("data")
+        if not isinstance(event_data, dict):
+            continue
+        message = event_data.get("message")
+        source = message.get("source") if isinstance(message, dict) else None
+        usage = event_data.get("usage")
+        if not isinstance(source, dict) or not isinstance(usage, dict):
+            continue
+        raw_provider = source.get("provider")
+        model = source.get("model")
+        if not isinstance(raw_provider, str) or not isinstance(model, str) or not model:
+            continue
+        provider = _dsh_provider(raw_provider, model)
+        if provider is None:
+            continue
+        tokens = (
+            _token_count(usage.get("inputTokens")),
+            _token_count(usage.get("outputTokens")),
+            _token_count(usage.get("cacheReadTokens")),
+            _token_count(usage.get("cacheWriteTokens")),
+        )
+        _add_tokens(result, (provider, model.strip()), tokens)
+    return result
+
+
+def _read_zstd(path: Path, timeout: float = 10.0) -> bytes:
+    executable = shutil.which("zstd")
+    if executable is None:
+        raise RuntimeError("zstd nicht gefunden")
+    try:
+        proc = subprocess.run(
+            [executable, "-dc", str(path)], capture_output=True, timeout=timeout
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"zstd: {type(exc).__name__}") from None
+    if proc.returncode != 0:
+        raise RuntimeError(f"zstd: Exit {proc.returncode}")
+    return proc.stdout
+
+
+def scan_dsh_tokens(sessions: Path, week_start: float, week_end: float,
+                    cache: dict | None = None, errors: list[str] | None = None) -> dict:
+    result = {}
+    sessions = Path(sessions)
+    if not sessions.is_dir():
+        return result
+    try:
+        paths = _select_dsh_logs(sessions)
+    except OSError:
+        return result
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_mtime < week_start:
+            continue
+        cache_key = ("dsh", str(path))
+        cached = cache.get(cache_key) if cache is not None else None
+        if (cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size
+                and cached[2] == week_start):
+            _merge_tokens(result, cached[3])
+            continue
+        try:
+            data = _read_zstd(path) if path.name.endswith(".jsonl.zstd") else path.read_bytes()
+        except Exception as exc:  # noqa: BLE001 - andere Sitzungsdateien weiter auswerten
+            if errors is not None:
+                errors.append(_short_text(exc))
+            continue
+        per_file = parse_dsh_tokens(data, week_start, week_end)
+        if cache is not None:
+            cache[cache_key] = (stat.st_mtime_ns, stat.st_size, week_start, per_file)
+        _merge_tokens(result, per_file)
+    return result
+
+
+# --- Wochenausgaben zusammenführen -----------------------------------------
+
+
+def _price_tokens(source: str, tokens: dict, prices: dict,
+                  by_source: dict, unpriced: set[str]):
+    target = by_source.setdefault(source, {name: 0.0 for name in SPEND_PROVIDERS})
+    for (provider, model), usage in tokens.items():
+        price = _lookup_price(prices, provider, model)
+        if price is None:
+            unpriced.add(f"{provider} · {model}")
+            continue
+        target[provider] = target.get(provider, 0.0) + usage_cost_usd(usage, price)
+
+
+def fetch_weekly_spend(
+    now=None,
+    *,
+    cache_path: Path | None = None,
+    opencode_config: Path | None = None,
+    price_path: Path | None = None,
+    claude_projects: Path | None = None,
+    dsh_sessions: Path | None = None,
+    file_cache: dict | None = None,
+    env: dict | None = None,
+    fetcher=None,
+    opencode_stats: dict | None = None,
+) -> WeeklySpend:
+    """Ausgaben der laufenden Woche aus lokalen Protokollen schätzen.
+
+    Quellen: `opencode stats` (Kosten bereits in USD), Claude-Projekte
+    (claude-dsh, dedupliziert nach Antwort-ID) und dsh-Sitzungen. Die Summe
+    wird nach Anbieter gebündelt; Teilfehler einer Quelle stehen in `errors`.
+    """
+    now_ts = (time.time() if now is None
+              else now.timestamp() if isinstance(now, datetime)
+              else float(now))
+    start_dt, end_dt = week_bounds(now_ts)
+    week_start, week_end = start_dt.timestamp(), end_dt.timestamp()
+    cache_path = SPEND_CACHE_FILE if cache_path is None else Path(cache_path)
+    opencode_config = OPENCODE_CONFIG if opencode_config is None else Path(opencode_config)
+    price_path = PRICE_CACHE if price_path is None else Path(price_path)
+    claude_projects = CLAUDE_PROJECTS if claude_projects is None else Path(claude_projects)
+    dsh_sessions = DSH_SESSIONS if dsh_sessions is None else Path(dsh_sessions)
+    if file_cache is None:
+        file_cache = {}
+
+    by_source = {
+        source: {name: 0.0 for name in SPEND_PROVIDERS} for source in SPEND_SOURCES
+    }
+    errors: dict[str, str] = {}
+    unpriced: set[str] = set()
+
+    try:
+        stats = opencode_stats
+        if stats is None:
+            stats = _run_opencode_stats(now_ts, env=env)
+        if stats is not None:
+            provider_map = load_opencode_provider_map(opencode_config)
+            costs, missing = parse_opencode_spend(stats, provider_map)
+            by_source["OpenCode"] = costs
+            unpriced.update(missing)
+    except Exception as exc:  # noqa: BLE001 - übrige Quellen weiter auswerten
+        errors["OpenCode"] = _short_text(exc)
+
+    prices = load_price_catalog(price_path)
+
+    try:
+        tokens = scan_claude_tokens(claude_projects, week_start, week_end, file_cache)
+        _price_tokens("claude-dsh", tokens, prices, by_source, unpriced)
+    except Exception as exc:  # noqa: BLE001
+        errors["claude-dsh"] = _short_text(exc)
+
+    dsh_errors: list[str] = []
+    try:
+        tokens = scan_dsh_tokens(
+            dsh_sessions, week_start, week_end, file_cache, dsh_errors
+        )
+        _price_tokens("dsh", tokens, prices, by_source, unpriced)
+        if dsh_errors:
+            errors["dsh"] = _short_text("; ".join(dict.fromkeys(dsh_errors)))
+    except Exception as exc:  # noqa: BLE001
+        errors["dsh"] = _short_text(exc)
+
+    usd = {
+        provider: sum(by_source[source].get(provider, 0.0) for source in SPEND_SOURCES)
+        for provider in SPEND_PROVIDERS
+    }
+    cached = _load_json(cache_path)
+    previous_fx = cached.get("fx") if cached and isinstance(cached.get("fx"), dict) else None
+    fx = _resolve_fx(now_ts, previous_fx, fetcher)
+    return WeeklySpend(
+        week_start=week_start,
+        updated_at=now_ts,
+        usd=usd,
+        by_source=by_source,
+        usd_per_eur=fx["usd_per_eur"],
+        fx_date=fx["date"],
+        fx_fetched_at=fx["fetched_at"],
+        fx_attempt_at=fx["attempt_at"],
+        fx_stale=fx["stale"],
+        fx_error=fx["error"],
+        errors=errors,
+        unpriced=sorted(unpriced),
+    )
+
+
+def save_spend(spend: WeeklySpend, path: Path | None = None):
+    path = SPEND_CACHE_FILE if path is None else Path(path)
+    payload = {
+        "week_start": spend.week_start,
+        "updated_at": spend.updated_at,
+        "usd": {name: spend.usd.get(name, 0.0) for name in SPEND_PROVIDERS},
+        "by_source": {
+            source: {name: values.get(name, 0.0) for name in SPEND_PROVIDERS}
+            for source, values in spend.by_source.items()
+        },
+        "fx": {
+            "date": spend.fx_date,
+            "usd_per_eur": spend.usd_per_eur,
+            "fetched_at": spend.fx_fetched_at,
+            "attempt_at": spend.fx_attempt_at,
+            "stale": spend.fx_stale,
+            "error": spend.fx_error,
+        },
+        "errors": dict(spend.errors),
+        "unpriced": list(spend.unpriced),
+    }
+    _write_json(path, payload)
+
+
+def restore_spend(path: Path | None = None, now=None) -> WeeklySpend | None:
+    """Gespeicherte Ausgaben nur übernehmen, wenn sie zur laufenden Woche passen."""
+    path = SPEND_CACHE_FILE if path is None else Path(path)
+    payload = _load_json(path)
+    if payload is None:
+        return None
+    try:
+        week_start = float(payload["week_start"])
+        updated_at = float(payload.get("updated_at") or 0.0)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if abs(week_start - week_start_timestamp(now)) > 1.0:
+        return None
+
+    def number(value, default=0.0):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        return float(value)
+
+    raw_usd = payload.get("usd") if isinstance(payload.get("usd"), dict) else {}
+    usd = {name: max(0.0, number(raw_usd.get(name, 0.0))) for name in SPEND_PROVIDERS}
+    by_source = {}
+    raw_by_source = payload.get("by_source")
+    if isinstance(raw_by_source, dict):
+        for source, values in raw_by_source.items():
+            if not isinstance(values, dict):
+                continue
+            by_source[str(source)] = {
+                name: max(0.0, number(values.get(name, 0.0))) for name in SPEND_PROVIDERS
+            }
+    fx = payload.get("fx") if isinstance(payload.get("fx"), dict) else {}
+    rate = number(fx.get("usd_per_eur"), 0.0)
+    fetched_at = fx.get("fetched_at")
+    attempt_at = fx.get("attempt_at")
+    errors = payload.get("errors") if isinstance(payload.get("errors"), dict) else {}
+    unpriced = payload.get("unpriced") if isinstance(payload.get("unpriced"), list) else []
+    return WeeklySpend(
+        week_start=week_start,
+        updated_at=updated_at,
+        usd=usd,
+        by_source=by_source,
+        usd_per_eur=rate if rate > 0 else None,
+        fx_date=fx.get("date") if isinstance(fx.get("date"), str) else None,
+        fx_fetched_at=(float(fetched_at)
+                       if isinstance(fetched_at, (int, float)) and not isinstance(fetched_at, bool)
+                       else None),
+        fx_attempt_at=(float(attempt_at)
+                       if isinstance(attempt_at, (int, float)) and not isinstance(attempt_at, bool)
+                       else None),
+        fx_stale=bool(fx.get("stale")),
+        fx_error=fx.get("error") if isinstance(fx.get("error"), str) else None,
+        errors={str(key): str(value) for key, value in errors.items()},
+        unpriced=[str(item) for item in unpriced],
+    )
+
+
+def demo_spend(now=None) -> WeeklySpend:
+    now_ts = (time.time() if now is None
+              else now.timestamp() if isinstance(now, datetime)
+              else float(now))
+    week_start = week_bounds(now_ts)[0].timestamp()
+    return WeeklySpend(
+        week_start=week_start,
+        updated_at=now_ts,
+        usd={DEEPSEEK: 1.20, OPENROUTER: 0.14},
+        by_source={
+            "OpenCode": {DEEPSEEK: 0.95, OPENROUTER: 0.11},
+            "claude-dsh": {DEEPSEEK: 0.25, OPENROUTER: 0.0},
+            "dsh": {DEEPSEEK: 0.0, OPENROUTER: 0.03},
+        },
+        usd_per_eur=1.07,
+        fx_date=datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d"),
+        fx_fetched_at=now_ts,
+        fx_attempt_at=now_ts,
+    )
+
+
 # -------------------------------------------------------------------- Cache
 
 
@@ -649,13 +1486,7 @@ def save_cache(accounts: list[Account], path: Path = CACHE_FILE):
             if a.limits
         }
     }
-    tmp = path.with_suffix(".tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(payload))
-        os.replace(tmp, path)  # atomar: nie eine halb geschriebene Datei
-    except OSError:
-        pass
+    _write_json(path, payload)
 
 
 def restore_cache(accounts: list[Account], path: Path = CACHE_FILE):
