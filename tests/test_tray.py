@@ -67,27 +67,38 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(clt.spend_amount_text(spend), "1,00 €")
         self.assertEqual(clt.spend_amount_text(spend, p.DEEPSEEK), "1,00 €")
         self.assertEqual(clt.spend_amount_text(spend, p.OPENROUTER), "0,00 €")
-        self.assertEqual(clt.spend_note(spend), "geschätzt · Kurs vom 17.12.")
+        self.assertEqual(clt.spend_fraction(spend, p.DEEPSEEK), 1.0)
+        self.assertEqual(clt.spend_fraction(spend, p.OPENROUTER), 0.0)
+        mixed = p.WeeklySpend(week_start=0, updated_at=0,
+                              usd={p.DEEPSEEK: 0.75, p.OPENROUTER: 0.25})
+        self.assertEqual(clt.spend_fraction(mixed, p.DEEPSEEK), 0.75)
+        self.assertEqual(clt.spend_fraction(mixed, p.OPENROUTER), 0.25)
+        self.assertEqual(clt.spend_fraction(None, p.DEEPSEEK), 0.0)
         self.assertEqual(clt.spend_summary(spend),
-                         "Diese Woche: DeepSeek 1,00 € · OpenRouter 0,00 € (geschätzt)")
+                         "Wochenausgabe: DeepSeek 1,00 € · OpenRouter 0,00 €")
         spend.errors = {"OpenCode": "kaputt"}
-        self.assertTrue(clt.spend_summary(spend).endswith("(geschätzt, unvollständig)"))
+        self.assertTrue(clt.spend_summary(spend).endswith("(unvollständig)"))
         spend.fx_stale = True
         self.assertTrue(clt.spend_summary(spend).endswith(
-            "(geschätzt, unvollständig, Kurs veraltet)"))
+            "(unvollständig, Kurs veraltet)"))
         spend.errors, spend.fx_stale = {}, False
 
         no_rate = p.WeeklySpend(week_start=0, updated_at=0,
                                 usd={p.DEEPSEEK: 1.0, p.OPENROUTER: 0.0})
         self.assertEqual(clt.spend_amount_text(no_rate), "1,00 $")
-        self.assertIn("ECB-Kurs nicht verfügbar", clt.spend_note(no_rate))
-        self.assertTrue(clt.spend_summary(no_rate).endswith(
-            "(geschätzt, ECB-Kurs fehlt)"))
-        self.assertEqual(clt.spend_summary(None), "Diese Woche: lädt …")
-        self.assertEqual(clt.spend_summary(None, "kaputt"), "Diese Woche: Fehler: kaputt")
+        self.assertTrue(clt.spend_summary(no_rate).endswith("(ECB-Kurs fehlt)"))
+        self.assertEqual(clt.spend_summary(None), "Wochenausgabe: lädt …")
+        self.assertEqual(clt.spend_summary(None, "kaputt"), "Wochenausgabe: Fehler: kaputt")
         tiny = p.WeeklySpend(week_start=0, updated_at=0,
                              usd={p.DEEPSEEK: 0.001, p.OPENROUTER: 0.0})
         self.assertEqual(clt.spend_amount_text(tiny), "< 0,01 $")
+
+        self.assertEqual(set(clt.SPEND_RGB), {p.DEEPSEEK, p.OPENROUTER})
+        self.assertNotEqual(clt.SPEND_RGB[p.DEEPSEEK], clt.SPEND_RGB[p.OPENROUTER])
+        self.assertIn("progressbar.spend-deepseek progress", clt.CSS)
+        self.assertIn("progressbar.spend-openrouter progress", clt.CSS)
+        self.assertNotIn("geschätzt", clt.spend_summary(spend))
+        self.assertNotIn("Kurs vom", clt.CSS)
 
 
 class TimerTest(unittest.TestCase):

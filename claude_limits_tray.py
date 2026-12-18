@@ -65,6 +65,12 @@ LEVEL_RGB = {
     "crit": (229, 72, 77),   # ab 90 %
 }
 
+# Anbieterfarben für die Wochenausgaben: kühles DeepSeek-Blau und gedämpftes Grün
+SPEND_RGB = {
+    providers.DEEPSEEK: (79, 120, 236),   # DeepSeek-Blau
+    providers.OPENROUTER: (67, 180, 138), # eher grünlich, ähnliche Sättigung
+}
+
 
 # ------------------------------------------------------------------- Darstellung
 
@@ -210,42 +216,33 @@ def spend_amount_text(spend: WeeklySpend, provider: str | None = None) -> str:
     return _money_eur(eur) if eur is not None else _money_usd(usd)
 
 
-def _short_fx_date(value: str | None) -> str:
-    if not value:
-        return ""
-    try:
-        return datetime.strptime(value, "%Y-%m-%d").strftime("%d.%m.")
-    except ValueError:
-        return value
-
-
-def spend_note(spend: WeeklySpend) -> str:
-    if not spend.usd_per_eur:
-        return "geschätzt · ECB-Kurs nicht verfügbar (Beträge in USD)"
-    parts = ["geschätzt"]
-    if spend.fx_date:
-        parts.append(f"Kurs vom {_short_fx_date(spend.fx_date)}")
-    if spend.fx_stale:
-        parts.append("Kurs veraltet")
-    return " · ".join(parts)
-
-
 def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> str:
     if spend is None:
         if extra_error:
-            return f"Diese Woche: Fehler: {extra_error}"
-        return "Diese Woche: lädt …"
+            return f"Wochenausgabe: Fehler: {extra_error}"
+        return "Wochenausgabe: lädt …"
     values = " · ".join(
         f"{name} {spend_amount_text(spend, name)}" for name in providers.SPEND_PROVIDERS
     )
-    flags = ["geschätzt"]
+    flags = []
     if spend.errors or spend.unpriced or extra_error:
         flags.append("unvollständig")
     if spend.fx_stale:
         flags.append("Kurs veraltet")
     if not spend.usd_per_eur:
         flags.append("ECB-Kurs fehlt")
-    return f"Diese Woche: {values} ({', '.join(flags)})"
+    suffix = f" ({', '.join(flags)})" if flags else ""
+    return f"Wochenausgabe: {values}{suffix}"
+
+
+def spend_fraction(spend: WeeklySpend | None, provider: str) -> float:
+    """Anteil eines Anbieters an der Wochenausgabe für die Balkenfüllung (0..1)."""
+    if spend is None:
+        return 0.0
+    total = spend.total_usd()
+    if total <= 0:
+        return 0.0
+    return min(max(spend.usd.get(provider, 0.0) / total, 0.0), 1.0)
 
 
 # ------------------------------------------------------------------ Tray (SNI)
@@ -487,6 +484,9 @@ progressbar progress { min-height: 8px; border-radius: 4px; }
 """ + "".join(
     f"progressbar.{name} progress {{ background-color: #{r:02x}{g:02x}{b:02x}; }}\n"
     for name, (r, g, b) in LEVEL_RGB.items()
+) + "".join(
+    f"progressbar.spend-{provider.lower()} progress {{ background-color: #{r:02x}{g:02x}{b:02x}; }}\n"
+    for provider, (r, g, b) in SPEND_RGB.items()
 )
 
 
@@ -513,7 +513,6 @@ class LimitsApp:
         self._spend_error: str | None = None
         self._spend_retry_after = 0.0
         self._spend_file_cache: dict = {}
-        self.spend_status: Gtk.Label | None = None
         self._last_scan = 0.0
         self._icon_at = 0.0
         self._ever_active = False
@@ -568,11 +567,10 @@ class LimitsApp:
         if self._spend_refreshing or self.demo:
             return
         if self.spend is not None and self.spend.week_start != providers.week_start_timestamp():
-            self.spend = None  # Vorwoche nie unter „Diese Woche“ weiterzeigen
+            self.spend = None  # Vorwoche nie als aktuelle Wochenausgabe weiterzeigen
             self._spend_error = None
             self._render_spend()
         self._spend_refreshing = True
-        self._update_spend_status(time.time())
 
         def work():
             try:
@@ -608,58 +606,35 @@ class LimitsApp:
         for child in box.get_children():
             box.remove(child)
         spend = self.spend
-        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        head.pack_start(_label("Diese Woche (Mo–So)", "account-title"), True, True, 0)
+        for provider in providers.SPEND_PROVIDERS:
+            block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            block.pack_start(_label(provider, "account-title"), False, False, 0)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            top.pack_start(_label("Wochenausgabe", "limit-name"), True, True, 0)
+            value = (spend_amount_text(spend, provider) if spend is not None
+                     else ("—" if self._spend_error else "lädt …"))
+            top.pack_end(_label(value, "limit-value", 1.0), False, False, 0)
+            block.pack_start(top, False, False, 0)
+            bar = Gtk.ProgressBar()
+            bar.set_fraction(spend_fraction(spend, provider))
+            bar.get_style_context().add_class(f"spend-{provider.lower()}")
+            block.pack_start(bar, False, False, 0)
+            box.pack_start(block, False, False, 0)
+        details = []
         if spend is not None:
-            head.pack_end(
-                _label(spend_amount_text(spend), "limit-value", 1.0), False, False, 0
-            )
-        box.pack_start(head, False, False, 0)
-        self.spend_status = None
-        if spend is None:
-            error = _label(self._spend_error or "wird geladen …", "hint")
-            error.set_line_wrap(True)
-            error.set_max_width_chars(46)
-            box.pack_start(error, False, False, 0)
-        else:
-            for provider in providers.SPEND_PROVIDERS:
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                row.pack_start(_label(provider, "limit-name"), True, True, 0)
-                row.pack_end(
-                    _label(spend_amount_text(spend, provider), "", 1.0), False, False, 0
-                )
-                box.pack_start(row, False, False, 0)
-            self.spend_status = _label(css="limit-reset")
-            box.pack_start(self.spend_status, False, False, 0)
-            details = [f"{source}: {message}" for source, message in spend.errors.items()]
-            if self._spend_error:
-                details.append(self._spend_error)
+            details.extend(f"{source}: {message}" for source, message in spend.errors.items())
             if spend.unpriced:
                 details.append("ohne Preis: " + ", ".join(spend.unpriced))
-            if details:
-                hint = _label("; ".join(details), "hint")
-                hint.set_line_wrap(True)
-                hint.set_max_width_chars(46)
-                box.pack_start(hint, False, False, 0)
+        if self._spend_error:
+            details.append(self._spend_error)
+        if details:
+            hint = _label("; ".join(details), "hint")
+            hint.set_line_wrap(True)
+            hint.set_max_width_chars(46)
+            box.pack_start(hint, False, False, 0)
         separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
         box.pack_start(separator, False, False, 4)
         box.show_all()
-        self._update_spend_status(time.time())
-
-    def _update_spend_status(self, now: float):
-        if self.spend_status is None or self.spend is None:
-            return
-        if self._spend_refreshing:
-            self.spend_status.set_text("Aktualisiere …")
-            return
-        parts = [spend_note(self.spend)]
-        if self.spend.updated_at:
-            parts.append(f"Stand vor {_duration(max(0.0, now - self.spend.updated_at))}")
-        if self.spend.fx_error and self.spend.usd_per_eur:
-            self.spend_status.set_tooltip_text(self.spend.fx_error)
-        else:
-            self.spend_status.set_tooltip_text(None)
-        self.spend_status.set_text(" · ".join(parts))
 
     def _scan_activity(self):
         """Nutzung erkennen und lokal protokollierte Codex-Limits übernehmen."""
@@ -753,7 +728,7 @@ class LimitsApp:
         header.pack_end(close_button, False, False, 0)
         outer.pack_start(header, False, False, 0)
 
-        self.spend_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.spend_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.spend_box.set_margin_start(16)
         self.spend_box.set_margin_end(16)
         self.spend_box.set_margin_top(4)
@@ -831,7 +806,6 @@ class LimitsApp:
         if not self.win.get_visible():
             return
         now = time.time()
-        self._update_spend_status(now)
         for section in self.sections:
             account: Account = section["account"]
             for limit, label in section["resets"]:
