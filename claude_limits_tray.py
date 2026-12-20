@@ -66,10 +66,12 @@ LEVEL_RGB = {
     "crit": (229, 72, 77),   # ab 90 %
 }
 
-# Anbieterfarben für die Wochenausgaben: kühles DeepSeek-Blau und gedämpftes Grün
+# Anbieterfarben für die Wochenausgaben: kühles DeepSeek-Blau, gedämpftes Grün
+# und ein neutrales Grau für OpenCode Zen, damit Blau/Grün nicht konkurrieren
 SPEND_RGB = {
     providers.DEEPSEEK: (79, 120, 236),   # DeepSeek-Blau
     providers.OPENROUTER: (67, 180, 138), # eher grünlich, ähnliche Sättigung
+    providers.OPENCODE: (146, 148, 158),  # neutral für OpenCode Zen
 }
 
 
@@ -215,6 +217,44 @@ def spend_amount_text(spend: WeeklySpend, provider: str | None = None) -> str:
     else:
         eur, usd = spend.eur(provider), spend.usd.get(provider, 0.0)
     return _money_eur(eur) if eur is not None else _money_usd(usd)
+
+
+def _short_count(value: float) -> str:
+    return f"{value:.1f}".replace(".", ",").removesuffix(",0")
+
+
+def token_text(value: int) -> str:
+    """Token-Menge kompakt: 359k, 3,4 Mio, 1,3 Mrd."""
+    value = max(0, int(value))
+    if value >= 999_950_000:
+        return f"{_short_count(value / 1_000_000_000)} Mrd"
+    if value >= 999_950:
+        return f"{_short_count(value / 1_000_000)} Mio"
+    if value >= 100_000:
+        return f"{value // 1_000}k"
+    if value >= 1_000:
+        return f"{_short_count(value / 1_000)}k"
+    return str(value)
+
+
+def spend_row_text(spend: WeeklySpend, provider: str) -> str:
+    return (f"{spend_amount_text(spend, provider)} · "
+            f"{token_text(spend.token_total(provider))} Tokens")
+
+
+def spend_row_tooltip(spend: WeeklySpend, provider: str) -> str:
+    return (f"{token_text(spend.token_total(provider))} Tokens ohne Cache\n"
+            f"Cache: {token_text(spend.cache_token_total(provider))} Tokens")
+
+
+def spend_token_summary(spend: WeeklySpend | None) -> str:
+    if spend is None:
+        return "Tokens: lädt …"
+    values = " · ".join(
+        f"{name} {token_text(spend.token_total(name))}"
+        for name in providers.TOKEN_PROVIDERS
+    )
+    return f"Tokens: {values}"
 
 
 def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> str:
@@ -679,16 +719,23 @@ class LimitsApp:
         bar.set_tooltip_text(f"Maximum: {_money_eur(SPEND_MAX_EUR)}")
         block.pack_start(bar, False, False, 0)
         if spend is not None:
-            legend = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            legend = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             for provider in providers.SPEND_PROVIDERS:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 r, g, b = SPEND_RGB[provider]
-                item = _label(css="spend-legend")
-                item.set_markup(
-                    f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span> '
-                    f"{GLib.markup_escape_text(provider)} "
-                    f"{GLib.markup_escape_text(spend_amount_text(spend, provider))}"
+                dot = _label(css="spend-legend")
+                dot.set_markup(f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span>')
+                row.pack_start(dot, False, False, 0)
+                name_label = _label(provider, "spend-legend")
+                row.pack_start(name_label, True, True, 0)
+                value_label = _label(
+                    spend_row_text(spend, provider), "spend-legend", 1.0
                 )
-                legend.pack_start(item, True, True, 0)
+                row.pack_end(value_label, False, False, 0)
+                tooltip = spend_row_tooltip(spend, provider)
+                for widget in (row, dot, name_label, value_label):
+                    widget.set_tooltip_text(tooltip)
+                legend.pack_start(row, False, False, 0)
             block.pack_start(legend, False, False, 0)
         box.pack_start(block, False, False, 0)
         details = []
@@ -746,6 +793,8 @@ class LimitsApp:
             for account in self.accounts
         ]
         lines.append(spend_summary(self.spend, self._spend_error))
+        if self.spend is not None:
+            lines.append(spend_token_summary(self.spend))
         return title, "\n".join(lines)
 
     # --- UI -------------------------------------------------------------
