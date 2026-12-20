@@ -5,10 +5,9 @@
 Wer Claude- und ChatGPT/Codex-Abos intensiv nutzt, muss für die Frage „Wie viel ist
 noch übrig?" regelmäßig die Nutzungsseiten im Browser oder `/status` öffnen. Das
 unterbricht den Arbeitsfluss und passiert meist erst dann, wenn ein Limit schon greift.
-Zusätzlich fehlt ein Überblick, was die laufende Woche bei den DeepSeek- und
-OpenRouter-Zugängen über OpenCode, dsh und claude-dsh ungefähr gekostet hat und wie
-viele Tokens dabei durch DeepSeek, OpenRouter und OpenCode Zen liefen, ohne dafür
-verschiedene Abrechnungsportale zu öffnen.
+Zusätzlich fehlt ein Überblick, was die laufende Woche bei den DeepSeek-,
+OpenRouter- und OpenCode-Zen-Zugängen ungefähr gekostet hat und wie viele Tokens
+dabei durch sie liefen, ohne dafür verschiedene Abrechnungsportale zu öffnen.
 
 ## Lösung
 
@@ -18,8 +17,8 @@ bei mehreren gleichzeitig das am stärksten ausgelastete; der Ring zeigt dessen
 5-Stunden-Limit (sonst das nächstlängere) und färbt sich orange ab 70 % bzw. rot ab 90 %,
 sobald irgendein Limit dieses Abos die Schwelle erreicht. Ein Linksklick öffnet ein kleines Fenster mit allen Abos: Plan, Limits, Prozent,
 Reset-Countdown und Reset-Uhrzeit. Dazu zeigt Fenster und Tooltip die geschätzten
-Ausgaben der laufenden Kalenderwoche (Mo–So) in Euro, gebündelt nach DeepSeek und
-OpenRouter, sowie die Token-Mengen je Anbieter. Kein Browser, kein Kontextwechsel.
+Ausgaben der laufenden Kalenderwoche (Mo–So) in Euro und die Token-Mengen,
+gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontextwechsel.
 
 ## Funktionsumfang (Scope)
 
@@ -38,11 +37,10 @@ OpenRouter, sowie die Token-Mengen je Anbieter. Kein Browser, kein Kontextwechse
 - Automatische Aktualisierung: 60 s bei offenem Fenster, sonst 5 min je Abo; Codex zusätzlich
   live aus den Sitzungsprotokollen
 - Cache je Abo in `~/.cache/claude-limits-tray/usage.json` — Werte sind nach Neustart sofort da
-- Wochenausgaben (Mo–So) in €, gebündelt nach DeepSeek und OpenRouter; Quellen OpenCode,
-  claude-dsh (Claude-Projektprotokolle) und dsh (komprimierte Sitzungen); Anzeige in
-  Fenster und Tooltip
-- Token-Mengen je Anbieter (DeepSeek, OpenRouter und OpenCode Zen) neben den Ausgaben,
-  ohne Cache; Cache-Tokens stehen im Tooltip der Anbieterzeile
+- Wochenausgaben (Mo–So) in € und Token-Mengen je Anbieter (DeepSeek, OpenRouter,
+  OpenCode Zen); Quellen OpenCode, claude-dsh (Claude-Projektprotokolle) und dsh
+  (komprimierte Sitzungen); Anzeige in Fenster und Tooltip
+- Tokens ohne Cache neben den Ausgaben; Cache-Tokens stehen im Tooltip der Anbieterzeile
 - Wochenausgaben sind geschätzt aus lokalen Nutzungsdaten und Listenpreisen
   (`~/.cache/opencode/models.json` plus DeepSeek-/Free-Fallback), kein Provider-Billing;
   unbekannte Modelle werden als Hinweis gemeldet statt geschätzt
@@ -69,8 +67,8 @@ OpenRouter, sowie die Token-Mengen je Anbieter. Kein Browser, kein Kontextwechse
 
 | Datei | Zeilen | Zweck |
 |---|---:|---|
-| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1197 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
-| `~/Projekte/claude-limits-tray/providers.py` | 1623 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/Tokens/FX/Preise |
+| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1205 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
+| `~/Projekte/claude-limits-tray/providers.py` | 1630 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/Tokens/FX/Preise |
 | `~/Projekte/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/Projekte/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
 | `~/Projekte/claude-limits-tray/usage-tray` | — | Befehl `start`/`stop`/`status` (findet die Instanz über D-Bus) |
@@ -93,9 +91,9 @@ OpenRouter, sowie die Token-Mengen je Anbieter. Kein Browser, kein Kontextwechse
   `<profil>/sessions/**/rollout-*.jsonl`
 - Aktivität Claude: Sitzungen in `~/.claude/projects/` mit Claude-Modell (claude-dsh zählt nicht)
 - Datenquelle Wochenausgaben/Tokens: `opencode stats --days N --json --cost --models`
-  für die Kalenderwoche (Kosten und Tokens je Modell; Custom-Provider über Name/baseURL in
-  `~/.config/opencode/opencode.json` zugeordnet, `opencode` zählt zu den Tokens, API-Keys
-  ignoriert); Assistant-Usage aus `~/.claude/projects/**/*.jsonl`
+  für die Kalenderwoche (Kosten und Tokens je Modell, inklusive OpenCode Zen;
+  Custom-Provider über Name/baseURL in `~/.config/opencode/opencode.json` zugeordnet,
+  API-Keys ignoriert); Assistant-Usage aus `~/.claude/projects/**/*.jsonl`
   dedupliziert nach `message.id`; `assistant/message` aus
   `~/.dsh/sessions/**/*.jsonl.zstd` via `zstd -dc` (je Sitzung nur die neueste
   Formatgeneration, geerbte Fork-Prefixes vor `session/end-seed` ignoriert); Preise aus
@@ -134,8 +132,10 @@ lokalen Daten geprüft (Woche ~1,45 € geschätzt aus 1,55 USD).
 20.12.2026: Token-Mengen je Anbieter (DeepSeek, OpenRouter, OpenCode Zen) neben den
 Ausgaben ergänzt; Tokens ohne Cache, Cache im Zeilen-Tooltip, gemeinsame
 Anbieterlegende statt separater Balken (Branch `feature/token-tracking`, Ausgangscommit
-`c2636db`). 63 Unit-Tests; live geprüft (3,5 Mio/0,7 Mio/3,8 Mio Tokens ohne Cache,
-rund 268 Mio/18k/68 Mio Cache-Tokens).
+`c2636db`). Review-Befunde behoben (OpenCode-Zen-Kosten zählen mit, Tooltip auf der
+ganzen Zeile, nicht-finite Cache-Werte, Rundung bei 1 Mrd); 64 Unit-Tests; live
+geprüft (Woche ~2,00 € geschätzt; 3,5 Mio/0,7 Mio/4,2 Mio Tokens ohne Cache, rund
+268 Mio/18k/77 Mio Cache-Tokens).
 
 ## Nächste Schritte (optional)
 

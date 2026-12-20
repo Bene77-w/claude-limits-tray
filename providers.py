@@ -10,6 +10,7 @@ für die geschätzten Wochenausgaben fragt sie nur den ECB-Tageskurs ab.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import selectors
@@ -42,8 +43,8 @@ FX_RETRY_SECONDS = 10 * 60      # nach einem Fehlschlag nicht sofort erneut frag
 DEEPSEEK = "DeepSeek"
 OPENROUTER = "OpenRouter"
 OPENCODE = "OpenCode"
-SPEND_PROVIDERS = (DEEPSEEK, OPENROUTER)
-TOKEN_PROVIDERS = (DEEPSEEK, OPENROUTER, OPENCODE)
+SPEND_PROVIDERS = (DEEPSEEK, OPENROUTER, OPENCODE)
+TOKEN_PROVIDERS = SPEND_PROVIDERS
 SPEND_SOURCES = (OPENCODE, "claude-dsh", "dsh")
 
 ACTIVE_SECONDS = 600            # so lange gilt ein Abo nach der letzten Nutzung als "in Benutzung"
@@ -79,9 +80,8 @@ class Limit:
 class WeeklySpend:
     """Geschätzte Ausgaben und Tokens der laufenden Kalenderwoche (Mo–So).
 
-    Ausgaben sind nach Anbieter gebündelt; Tokens zählen ohne Cache (Cache
-    steht separat in `cache_tokens`). OpenCode Zen (`opencode`) ist ein
-    eigener Token-Anbieter, hat aber keine Ausgaben.
+    Beides ist nach Anbieter gebündelt (DeepSeek, OpenRouter und OpenCode
+    Zen); Tokens zählen ohne Cache (Cache steht separat in `cache_tokens`).
     """
 
     week_start: float
@@ -910,13 +910,17 @@ def usage_cost_usd(usage, price: dict) -> float:
 
 
 def load_opencode_provider_map(path: Path | None = None) -> dict[str, str]:
-    """Provider-IDs den beiden Anbietern zuordnen.
+    """Provider-IDs den bekannten Anbietern zuordnen.
 
     Liest aus der OpenCode-Konfiguration nur Namen und Basis-URLs, um
     eigene OpenRouter-/DeepSeek-Provider zu erkennen; andere Felder
     (insbesondere API-Keys) werden weder gespeichert noch verwendet.
     """
-    mapping = {"deepseek": DEEPSEEK, "openrouter": OPENROUTER}
+    mapping = {
+        "deepseek": DEEPSEEK,
+        "openrouter": OPENROUTER,
+        "opencode": OPENCODE,  # OpenCode Zen
+    }
     data = _load_json(OPENCODE_CONFIG if path is None else Path(path))
     if data is None:
         return mapping
@@ -972,10 +976,10 @@ def _run_opencode_stats(now: float, env: dict | None = None):
 def parse_opencode_usage(data, provider_map: dict[str, str] | None = None):
     """Kosten und Tokens aus `opencode stats --json --cost --models`.
 
-    Liefert `(kosten, tokens, cache_tokens, ohne_preis)`: Kosten je Anbieter,
-    Tokens ohne Cache (Input + Output + Reasoning) und Cache-Tokens (Lesen +
-    Schreiben) je Token-Anbieter. `opencode` (Zen) zählt zu den Tokens, nicht
-    zu den Ausgaben; unbekannte Provider-IDs werden nicht zugeordnet.
+    Liefert `(kosten, tokens, cache_tokens, ohne_preis)`: Kosten je Anbieter
+    (inklusive OpenCode Zen), Tokens ohne Cache (Input + Output + Reasoning)
+    und Cache-Tokens (Lesen + Schreiben) je Anbieter. Unbekannte Provider-IDs
+    werden nicht zugeordnet.
     """
     costs = {name: 0.0 for name in SPEND_PROVIDERS}
     tokens = {name: 0 for name in TOKEN_PROVIDERS}
@@ -995,16 +999,15 @@ def parse_opencode_usage(data, provider_map: dict[str, str] | None = None):
         if not isinstance(provider_id, str):
             continue
         provider = mapping.get(provider_id)
-        token_provider = OPENCODE if provider_id == "opencode" else provider
         usage = entry.get("tokens")
-        if token_provider in tokens and isinstance(usage, dict):
+        if provider in tokens and isinstance(usage, dict):
             cache = usage.get("cache") if isinstance(usage.get("cache"), dict) else {}
-            tokens[token_provider] += (
+            tokens[provider] += (
                 _token_count(usage.get("input"))
                 + _token_count(usage.get("output"))
                 + _token_count(usage.get("reasoning"))
             )
-            cache_tokens[token_provider] += (
+            cache_tokens[provider] += (
                 _token_count(cache.get("read")) + _token_count(cache.get("write"))
             )
         if provider is None:
@@ -1466,7 +1469,11 @@ def restore_spend(path: Path | None = None, now=None) -> WeeklySpend | None:
     def number(value, default=0.0):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return default
-        return float(value)
+        try:
+            result = float(value)
+        except OverflowError:
+            return default
+        return result if math.isfinite(result) else default
 
     raw_usd = payload.get("usd") if isinstance(payload.get("usd"), dict) else {}
     usd = {name: max(0.0, number(raw_usd.get(name, 0.0))) for name in SPEND_PROVIDERS}
@@ -1525,11 +1532,11 @@ def demo_spend(now=None) -> WeeklySpend:
     return WeeklySpend(
         week_start=week_start,
         updated_at=now_ts,
-        usd={DEEPSEEK: 1.20, OPENROUTER: 0.14},
+        usd={DEEPSEEK: 1.20, OPENROUTER: 0.14, OPENCODE: 0.0},
         by_source={
-            "OpenCode": {DEEPSEEK: 0.95, OPENROUTER: 0.11},
-            "claude-dsh": {DEEPSEEK: 0.25, OPENROUTER: 0.0},
-            "dsh": {DEEPSEEK: 0.0, OPENROUTER: 0.03},
+            "OpenCode": {DEEPSEEK: 0.95, OPENROUTER: 0.11, OPENCODE: 0.0},
+            "claude-dsh": {DEEPSEEK: 0.25, OPENROUTER: 0.0, OPENCODE: 0.0},
+            "dsh": {DEEPSEEK: 0.0, OPENROUTER: 0.03, OPENCODE: 0.0},
         },
         tokens={DEEPSEEK: 3_400_000, OPENROUTER: 700_000, OPENCODE: 35_800_000},
         cache_tokens={DEEPSEEK: 270_000_000, OPENROUTER: 5_000_000,

@@ -61,23 +61,27 @@ class PresentationTest(unittest.TestCase):
     def test_spend_formatting_and_summary(self):
         spend = p.WeeklySpend(
             week_start=0, updated_at=0,
-            usd={p.DEEPSEEK: 1.0711, p.OPENROUTER: 0.0},
+            usd={p.DEEPSEEK: 1.0711, p.OPENROUTER: 0.0, p.OPENCODE: 0.0},
             tokens={p.DEEPSEEK: 3_400_000, p.OPENROUTER: 700_000,
                     p.OPENCODE: 35_800_000},
+            cache_tokens={p.DEEPSEEK: 270_000_000, p.OPENROUTER: 5_000_000,
+                          p.OPENCODE: 33_000_000},
             usd_per_eur=1.0711, fx_date="2026-12-17",
         )
         self.assertEqual(clt.spend_amount_text(spend), "1,00 €")
         self.assertEqual(clt.spend_amount_text(spend, p.DEEPSEEK), "1,00 €")
         self.assertEqual(clt.spend_amount_text(spend, p.OPENROUTER), "0,00 €")
+        self.assertEqual(clt.spend_amount_text(spend, p.OPENCODE), "0,00 €")
         self.assertEqual(clt.SPEND_MAX_EUR, 3.50)
         self.assertEqual(clt.spend_bar_fractions(spend),
-                         {p.DEEPSEEK: 1.0 / 3.50, p.OPENROUTER: 0.0})
+                         {p.DEEPSEEK: 1.0 / 3.50, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
         mixed = p.WeeklySpend(week_start=0, updated_at=0,
                               usd={p.DEEPSEEK: 1.75, p.OPENROUTER: 0.35},
                               usd_per_eur=1.0)
         fractions = clt.spend_bar_fractions(mixed)
         self.assertAlmostEqual(fractions[p.DEEPSEEK], 0.5)
         self.assertAlmostEqual(fractions[p.OPENROUTER], 0.1)
+        self.assertAlmostEqual(fractions[p.OPENCODE], 0.0)
         self.assertAlmostEqual(sum(fractions.values()), 0.6)
         over = p.WeeklySpend(week_start=0, updated_at=0,
                              usd={p.DEEPSEEK: 3.0, p.OPENROUTER: 1.0},
@@ -86,13 +90,14 @@ class PresentationTest(unittest.TestCase):
         self.assertAlmostEqual(sum(fractions.values()), 1.0)
         self.assertAlmostEqual(fractions[p.DEEPSEEK], 0.75)
         self.assertAlmostEqual(fractions[p.OPENROUTER], 0.25)
+        self.assertAlmostEqual(fractions[p.OPENCODE], 0.0)
         self.assertEqual(clt.spend_bar_fractions(None),
-                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0})
+                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
         self.assertEqual(clt.spend_bar_fractions(
             p.WeeklySpend(week_start=0, updated_at=0)),
-            {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0})
+            {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
         self.assertEqual(clt.spend_summary(spend),
-                         "Wochenausgabe: DeepSeek 1,00 € · OpenRouter 0,00 €")
+                         "Wochenausgabe: DeepSeek 1,00 € · OpenRouter 0,00 € · OpenCode 0,00 €")
         spend.errors = {"OpenCode": "kaputt"}
         self.assertTrue(clt.spend_summary(spend).endswith("(unvollständig)"))
         spend.fx_stale = True
@@ -110,19 +115,27 @@ class PresentationTest(unittest.TestCase):
                              usd={p.DEEPSEEK: 0.001, p.OPENROUTER: 0.0})
         self.assertEqual(clt.spend_amount_text(tiny), "< 0,01 $")
 
-        self.assertEqual(set(clt.SPEND_RGB), {p.DEEPSEEK, p.OPENROUTER})
+        self.assertEqual(set(clt.SPEND_RGB), {p.DEEPSEEK, p.OPENROUTER, p.OPENCODE})
         self.assertNotEqual(clt.SPEND_RGB[p.DEEPSEEK], clt.SPEND_RGB[p.OPENROUTER])
-        self.assertEqual(set(clt.TOKEN_RGB), {p.DEEPSEEK, p.OPENROUTER, p.OPENCODE})
-        self.assertEqual(clt.TOKEN_RGB[p.DEEPSEEK], clt.SPEND_RGB[p.DEEPSEEK])
-        self.assertEqual(clt.TOKEN_RGB[p.OPENROUTER], clt.SPEND_RGB[p.OPENROUTER])
+        self.assertNotIn(clt.SPEND_RGB[p.OPENCODE],
+                         (clt.SPEND_RGB[p.DEEPSEEK], clt.SPEND_RGB[p.OPENROUTER]))
         self.assertEqual(clt.token_text(0), "0")
         self.assertEqual(clt.token_text(-5), "0")
         self.assertEqual(clt.token_text(999), "999")
         self.assertEqual([clt.token_text(v) for v in (
-            1_000, 1_500, 39_999, 359_476, 999_999, 1_000_000, 3_400_000,
-            35_800_000, 1_260_000_000,
-        )], ["1k", "1,5k", "40k", "359k", "999k", "1 Mio", "3,4 Mio",
-             "35,8 Mio", "1,3 Mrd"])
+            1_000, 1_500, 39_999, 99_950, 359_476, 999_949, 999_950, 999_999,
+            1_000_000, 3_400_000, 35_800_000, 999_949_999, 999_950_000,
+            1_260_000_000,
+        )], ["1k", "1,5k", "40k", "100k", "359k", "999k", "1 Mio", "1 Mio",
+             "1 Mio", "3,4 Mio", "35,8 Mio", "999,9 Mio", "1 Mrd", "1,3 Mrd"])
+        self.assertEqual(clt.spend_row_text(spend, p.DEEPSEEK),
+                         "1,00 € · 3,4 Mio Tokens")
+        self.assertEqual(clt.spend_row_text(spend, p.OPENCODE),
+                         "0,00 € · 35,8 Mio Tokens")
+        self.assertEqual(clt.spend_row_tooltip(spend, p.DEEPSEEK),
+                         "3,4 Mio Tokens ohne Cache\nCache: 270 Mio Tokens")
+        self.assertEqual(clt.spend_row_tooltip(spend, p.OPENCODE),
+                         "35,8 Mio Tokens ohne Cache\nCache: 33 Mio Tokens")
         self.assertEqual(clt.spend_token_summary(spend),
                          "Tokens: DeepSeek 3,4 Mio · OpenRouter 700k · OpenCode 35,8 Mio")
         self.assertEqual(clt.spend_token_summary(None), "Tokens: lädt …")

@@ -66,13 +66,13 @@ LEVEL_RGB = {
     "crit": (229, 72, 77),   # ab 90 %
 }
 
-# Anbieterfarben für die Wochenausgaben: kühles DeepSeek-Blau und gedämpftes Grün
+# Anbieterfarben für die Wochenausgaben: kühles DeepSeek-Blau, gedämpftes Grün
+# und ein neutrales Grau für OpenCode Zen, damit Blau/Grün nicht konkurrieren
 SPEND_RGB = {
     providers.DEEPSEEK: (79, 120, 236),   # DeepSeek-Blau
     providers.OPENROUTER: (67, 180, 138), # eher grünlich, ähnliche Sättigung
+    providers.OPENCODE: (146, 148, 158),  # neutral für OpenCode Zen
 }
-# Token-Zeile für OpenCode Zen bleibt neutral, damit Blau/Grün nicht konkurrieren
-TOKEN_RGB = {**SPEND_RGB, providers.OPENCODE: (146, 148, 158)}
 
 
 # ------------------------------------------------------------------- Darstellung
@@ -226,15 +226,25 @@ def _short_count(value: float) -> str:
 def token_text(value: int) -> str:
     """Token-Menge kompakt: 359k, 3,4 Mio, 1,3 Mrd."""
     value = max(0, int(value))
-    if value >= 1_000_000_000:
+    if value >= 999_950_000:
         return f"{_short_count(value / 1_000_000_000)} Mrd"
-    if value >= 1_000_000:
+    if value >= 999_950:
         return f"{_short_count(value / 1_000_000)} Mio"
     if value >= 100_000:
         return f"{value // 1_000}k"
     if value >= 1_000:
         return f"{_short_count(value / 1_000)}k"
     return str(value)
+
+
+def spend_row_text(spend: WeeklySpend, provider: str) -> str:
+    return (f"{spend_amount_text(spend, provider)} · "
+            f"{token_text(spend.token_total(provider))} Tokens")
+
+
+def spend_row_tooltip(spend: WeeklySpend, provider: str) -> str:
+    return (f"{token_text(spend.token_total(provider))} Tokens ohne Cache\n"
+            f"Cache: {token_text(spend.cache_token_total(provider))} Tokens")
 
 
 def spend_token_summary(spend: WeeklySpend | None) -> str:
@@ -710,23 +720,21 @@ class LimitsApp:
         block.pack_start(bar, False, False, 0)
         if spend is not None:
             legend = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            for provider in providers.TOKEN_PROVIDERS:
+            for provider in providers.SPEND_PROVIDERS:
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                r, g, b = TOKEN_RGB[provider]
+                r, g, b = SPEND_RGB[provider]
                 dot = _label(css="spend-legend")
                 dot.set_markup(f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span>')
                 row.pack_start(dot, False, False, 0)
-                row.pack_start(_label(provider, "spend-legend"), True, True, 0)
-                value = _label(
-                    f"{spend_amount_text(spend, provider)} · "
-                    f"{token_text(spend.token_total(provider))} Tokens",
-                    "spend-legend", 1.0,
+                name_label = _label(provider, "spend-legend")
+                row.pack_start(name_label, True, True, 0)
+                value_label = _label(
+                    spend_row_text(spend, provider), "spend-legend", 1.0
                 )
-                value.set_tooltip_text(
-                    f"{token_text(spend.token_total(provider))} Tokens ohne Cache\n"
-                    f"Cache: {token_text(spend.cache_token_total(provider))} Tokens"
-                )
-                row.pack_end(value, False, False, 0)
+                row.pack_end(value_label, False, False, 0)
+                tooltip = spend_row_tooltip(spend, provider)
+                for widget in (row, dot, name_label, value_label):
+                    widget.set_tooltip_text(tooltip)
                 legend.pack_start(row, False, False, 0)
             block.pack_start(legend, False, False, 0)
         box.pack_start(block, False, False, 0)

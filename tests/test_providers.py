@@ -639,7 +639,7 @@ class SpendMathTest(unittest.TestCase):
         self.assertEqual(mapping["openrouter"], p.OPENROUTER)
         self.assertEqual(mapping["favourite-models"], p.OPENROUTER)
         self.assertEqual(mapping["custom-ds"], p.DEEPSEEK)
-        self.assertNotIn("opencode", mapping)
+        self.assertEqual(mapping["opencode"], p.OPENCODE)
 
         stats = {"models": [
             {"model": {"id": "deepseek-flash", "providerID": "deepseek"}, "cost": 0.4,
@@ -656,18 +656,24 @@ class SpendMathTest(unittest.TestCase):
              "cost": 0.0,
              "tokens": {"input": 500, "output": 50, "reasoning": 25,
                         "cache": {"read": 5000, "write": 10}}},
+            {"model": {"id": "gpt-5.4", "providerID": "opencode"}, "cost": 0.03,
+             "tokens": {"input": 1000, "output": 100}},
             {"model": {"id": "kaputt", "providerID": "openrouter"}, "cost": None,
              "tokens": {"input": 9, "output": 1}},
+            {"model": {"id": "zen-unbekannt", "providerID": "opencode"}, "cost": None,
+             "tokens": {"input": 5, "output": 5}},
             {"model": {"id": "fremd", "providerID": "unbekannt"}, "cost": 0.0,
              "tokens": {"input": 999, "output": 999}},
         ]}
         costs, tokens, cache_tokens, unpriced = p.parse_opencode_usage(stats, mapping)
         self.assertAlmostEqual(costs[p.DEEPSEEK], 0.6)
         self.assertAlmostEqual(costs[p.OPENROUTER], 0.15)
-        self.assertEqual(tokens, {p.DEEPSEEK: 335, p.OPENROUTER: 53, p.OPENCODE: 575})
+        self.assertAlmostEqual(costs[p.OPENCODE], 0.03)
+        self.assertEqual(tokens, {p.DEEPSEEK: 335, p.OPENROUTER: 53, p.OPENCODE: 1685})
         self.assertEqual(cache_tokens,
                          {p.DEEPSEEK: 1020, p.OPENROUTER: 300, p.OPENCODE: 5010})
-        self.assertEqual(unpriced, ["OpenRouter · openrouter/kaputt"])
+        self.assertEqual(unpriced, ["OpenRouter · openrouter/kaputt",
+                                    "OpenCode · opencode/zen-unbekannt"])
         with self.assertRaises(ValueError):
             p.parse_opencode_usage({"models": "x"}, mapping)
 
@@ -871,7 +877,7 @@ class WeeklySpendFetchTest(TempDirTest):
              "tokens": {"input": 30, "output": 3, "reasoning": 2,
                         "cache": {"read": 300, "write": 0}}},
             {"model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode"},
-             "cost": 0.0,
+             "cost": 0.02,
              "tokens": {"input": 500, "output": 50, "reasoning": 25,
                         "cache": {"read": 5000, "write": 10}}},
         ]}
@@ -892,12 +898,14 @@ class WeeklySpendFetchTest(TempDirTest):
         self.assertEqual(spend.week_start, p.week_bounds(now_dt)[0].timestamp())
         self.assertAlmostEqual(spend.by_source["OpenCode"][p.DEEPSEEK], 0.5)
         self.assertAlmostEqual(spend.by_source["OpenCode"][p.OPENROUTER], 0.25)
+        self.assertAlmostEqual(spend.by_source["OpenCode"][p.OPENCODE], 0.02)
         self.assertAlmostEqual(spend.by_source["claude-dsh"][p.DEEPSEEK], 0.15 + 0.6 + 0.003)
         self.assertAlmostEqual(spend.by_source["dsh"][p.OPENROUTER], 0.1 + 0.2 + 0.01)
         self.assertAlmostEqual(spend.usd[p.DEEPSEEK], 0.5 + 0.753)
         self.assertAlmostEqual(spend.usd[p.OPENROUTER], 0.25 + 0.31)
+        self.assertAlmostEqual(spend.usd[p.OPENCODE], 0.02)
         self.assertEqual((spend.usd_per_eur, spend.fx_date, spend.fx_stale), (2.0, "2026-12-17", False))
-        self.assertAlmostEqual(spend.total_eur(), (0.5 + 0.753 + 0.25 + 0.31) / 2.0)
+        self.assertAlmostEqual(spend.total_eur(), (0.5 + 0.753 + 0.25 + 0.31 + 0.02) / 2.0)
         self.assertEqual((spend.errors, spend.unpriced), ({}, []))
         self.assertEqual(spend.tokens,
                          {p.DEEPSEEK: 2_000_115, p.OPENROUTER: 2_000_035, p.OPENCODE: 575})
@@ -910,6 +918,7 @@ class WeeklySpendFetchTest(TempDirTest):
         restored = p.restore_spend(cache, now_dt)
         self.assertIsNotNone(restored)
         self.assertAlmostEqual(restored.usd[p.DEEPSEEK], spend.usd[p.DEEPSEEK])
+        self.assertAlmostEqual(restored.usd[p.OPENCODE], 0.02)
         self.assertAlmostEqual(restored.usd_per_eur, 2.0)
         self.assertAlmostEqual(restored.by_source["dsh"][p.OPENROUTER], 0.31)
         self.assertEqual(restored.tokens, spend.tokens)
@@ -929,7 +938,8 @@ class WeeklySpendFetchTest(TempDirTest):
                                               fixture["cache_path"].stat().st_mtime))
         spend = p.fetch_weekly_spend(now_dt, fetcher=lambda *_: ECB_XML, **fixture)
         self.assertIn("OpenCode", spend.errors)
-        self.assertEqual(spend.by_source["OpenCode"], {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0})
+        self.assertEqual(spend.by_source["OpenCode"],
+                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
         self.assertIn(f"{p.DEEPSEEK} · deepseek-unbekannt", spend.unpriced)
         self.assertAlmostEqual(spend.usd[p.DEEPSEEK], 0.753)  # andere Quellen zählen weiter
         self.assertEqual(spend.tokens,
@@ -948,6 +958,27 @@ class WeeklySpendFetchTest(TempDirTest):
         }))
         spend = p.restore_spend(path, now_dt)
         self.assertIsNotNone(spend)
+        self.assertEqual(spend.usd[p.OPENCODE], 0.0)
+        self.assertEqual(spend.tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(spend.cache_tokens,
+                         {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+
+    def test_restore_ignores_non_finite_and_invalid_cache_numbers(self):
+        now_dt = datetime(2026, 12, 18, 10, 0)
+        start, _end = p.week_bounds(now_dt)
+        path = self.dir / "spend.json"
+        path.write_text(json.dumps({
+            "week_start": start.timestamp(), "updated_at": now_dt.timestamp(),
+            "usd": {p.DEEPSEEK: 1.0, p.OPENROUTER: 0.2, p.OPENCODE: float("nan")},
+            "tokens": {p.DEEPSEEK: float("nan"), p.OPENROUTER: float("inf"),
+                       p.OPENCODE: 10 ** 400},
+            "cache_tokens": {p.DEEPSEEK: float("-inf"), p.OPENROUTER: True,
+                             p.OPENCODE: "5"},
+            "fx": {"date": "2026-12-17", "usd_per_eur": 1.0},
+        }))
+        spend = p.restore_spend(path, now_dt)
+        self.assertIsNotNone(spend)
+        self.assertEqual(spend.usd, {p.DEEPSEEK: 1.0, p.OPENROUTER: 0.2, p.OPENCODE: 0.0})
         self.assertEqual(spend.tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
         self.assertEqual(spend.cache_tokens,
                          {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
