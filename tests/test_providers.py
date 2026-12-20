@@ -562,6 +562,9 @@ class SpendMathTest(unittest.TestCase):
         )
         self.assertAlmostEqual(spend.eur(p.DEEPSEEK), 1.0)
         self.assertAlmostEqual(spend.total_eur(), 1.0)
+        self.assertEqual(spend.tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(spend.cache_tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(spend.token_total(), 0)
         no_rate = p.WeeklySpend(week_start=0.0, updated_at=0.0, usd={p.DEEPSEEK: 2.0})
         self.assertIsNone(no_rate.total_eur())
         self.assertIsNone(no_rate.eur(p.DEEPSEEK))
@@ -639,19 +642,34 @@ class SpendMathTest(unittest.TestCase):
         self.assertNotIn("opencode", mapping)
 
         stats = {"models": [
-            {"model": {"id": "deepseek-flash", "providerID": "deepseek"}, "cost": 0.4},
-            {"model": {"id": "deepseek-v4-pro", "providerID": "deepseek"}, "cost": 0.2},
-            {"model": {"id": "x/y", "providerID": "openrouter"}, "cost": 0.1},
-            {"model": {"id": "model", "providerID": "favourite-models"}, "cost": 0.05},
-            {"model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode"}, "cost": 0.0},
-            {"model": {"id": "kaputt", "providerID": "openrouter"}, "cost": None},
+            {"model": {"id": "deepseek-flash", "providerID": "deepseek"}, "cost": 0.4,
+             "tokens": {"input": 100, "output": 10, "reasoning": 5,
+                        "cache": {"read": 1000, "write": 20}}},
+            {"model": {"id": "deepseek-v4-pro", "providerID": "deepseek"}, "cost": 0.2,
+             "tokens": {"input": 200, "output": 20, "reasoning": 0}},
+            {"model": {"id": "x/y", "providerID": "openrouter"}, "cost": 0.1,
+             "tokens": {"input": 30, "output": 3, "reasoning": 2,
+                        "cache": {"read": 300}}},
+            {"model": {"id": "model", "providerID": "favourite-models"}, "cost": 0.05,
+             "tokens": {"input": 7, "output": 1}},
+            {"model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode"},
+             "cost": 0.0,
+             "tokens": {"input": 500, "output": 50, "reasoning": 25,
+                        "cache": {"read": 5000, "write": 10}}},
+            {"model": {"id": "kaputt", "providerID": "openrouter"}, "cost": None,
+             "tokens": {"input": 9, "output": 1}},
+            {"model": {"id": "fremd", "providerID": "unbekannt"}, "cost": 0.0,
+             "tokens": {"input": 999, "output": 999}},
         ]}
-        costs, unpriced = p.parse_opencode_spend(stats, mapping)
+        costs, tokens, cache_tokens, unpriced = p.parse_opencode_usage(stats, mapping)
         self.assertAlmostEqual(costs[p.DEEPSEEK], 0.6)
         self.assertAlmostEqual(costs[p.OPENROUTER], 0.15)
+        self.assertEqual(tokens, {p.DEEPSEEK: 335, p.OPENROUTER: 53, p.OPENCODE: 575})
+        self.assertEqual(cache_tokens,
+                         {p.DEEPSEEK: 1020, p.OPENROUTER: 300, p.OPENCODE: 5010})
         self.assertEqual(unpriced, ["OpenRouter · openrouter/kaputt"])
         with self.assertRaises(ValueError):
-            p.parse_opencode_spend({"models": "x"}, mapping)
+            p.parse_opencode_usage({"models": "x"}, mapping)
 
     def test_opencode_stats_command_and_errors(self):
         now = datetime(2026, 12, 18, 10, 0)  # Freitag -> 5 Tage ab Montag
@@ -846,8 +864,16 @@ class WeeklySpendFetchTest(TempDirTest):
             "attempt_at": now_dt.timestamp() - 100,
         }}))
         stats = {"models": [
-            {"model": {"id": "deepseek-flash", "providerID": "deepseek"}, "cost": 0.5},
-            {"model": {"id": "glm", "providerID": "favourite-models"}, "cost": 0.25},
+            {"model": {"id": "deepseek-flash", "providerID": "deepseek"}, "cost": 0.5,
+             "tokens": {"input": 100, "output": 10, "reasoning": 5,
+                        "cache": {"read": 1000, "write": 20}}},
+            {"model": {"id": "glm", "providerID": "favourite-models"}, "cost": 0.25,
+             "tokens": {"input": 30, "output": 3, "reasoning": 2,
+                        "cache": {"read": 300, "write": 0}}},
+            {"model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode"},
+             "cost": 0.0,
+             "tokens": {"input": 500, "output": 50, "reasoning": 25,
+                        "cache": {"read": 5000, "write": 10}}},
         ]}
         return {
             "cache_path": cache, "opencode_config": config, "price_path": prices,
@@ -873,6 +899,11 @@ class WeeklySpendFetchTest(TempDirTest):
         self.assertEqual((spend.usd_per_eur, spend.fx_date, spend.fx_stale), (2.0, "2026-12-17", False))
         self.assertAlmostEqual(spend.total_eur(), (0.5 + 0.753 + 0.25 + 0.31) / 2.0)
         self.assertEqual((spend.errors, spend.unpriced), ({}, []))
+        self.assertEqual(spend.tokens,
+                         {p.DEEPSEEK: 2_000_115, p.OPENROUTER: 2_000_035, p.OPENCODE: 575})
+        self.assertEqual(spend.cache_tokens,
+                         {p.DEEPSEEK: 1_001_020, p.OPENROUTER: 1_000_300, p.OPENCODE: 5010})
+        self.assertEqual(spend.token_total(), 4_000_725)
 
         cache = fixture["cache_path"]
         p.save_spend(spend, cache)
@@ -881,6 +912,8 @@ class WeeklySpendFetchTest(TempDirTest):
         self.assertAlmostEqual(restored.usd[p.DEEPSEEK], spend.usd[p.DEEPSEEK])
         self.assertAlmostEqual(restored.usd_per_eur, 2.0)
         self.assertAlmostEqual(restored.by_source["dsh"][p.OPENROUTER], 0.31)
+        self.assertEqual(restored.tokens, spend.tokens)
+        self.assertEqual(restored.cache_tokens, spend.cache_tokens)
         self.assertIsNone(p.restore_spend(cache, now_dt + timedelta(days=8)))
 
     def test_partial_errors_and_unpriced(self):
@@ -899,6 +932,25 @@ class WeeklySpendFetchTest(TempDirTest):
         self.assertEqual(spend.by_source["OpenCode"], {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0})
         self.assertIn(f"{p.DEEPSEEK} · deepseek-unbekannt", spend.unpriced)
         self.assertAlmostEqual(spend.usd[p.DEEPSEEK], 0.753)  # andere Quellen zählen weiter
+        self.assertEqual(spend.tokens,
+                         {p.DEEPSEEK: 2_000_015, p.OPENROUTER: 2_000_000, p.OPENCODE: 0})
+        self.assertEqual(spend.cache_tokens[p.DEEPSEEK], 1_000_000)
+        self.assertEqual(spend.cache_tokens[p.OPENROUTER], 1_000_000)
+
+    def test_restore_legacy_cache_without_tokens(self):
+        now_dt = datetime(2026, 12, 18, 10, 0)
+        start, _end = p.week_bounds(now_dt)
+        path = self.dir / "spend.json"
+        path.write_text(json.dumps({
+            "week_start": start.timestamp(), "updated_at": now_dt.timestamp(),
+            "usd": {p.DEEPSEEK: 1.0, p.OPENROUTER: 0.2}, "by_source": {},
+            "fx": {"date": "2026-12-17", "usd_per_eur": 1.0},
+        }))
+        spend = p.restore_spend(path, now_dt)
+        self.assertIsNotNone(spend)
+        self.assertEqual(spend.tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(spend.cache_tokens,
+                         {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
 
     def test_missing_rate_falls_back_to_usd(self):
         now_dt = datetime(2026, 12, 18, 10, 0)

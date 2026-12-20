@@ -4,16 +4,16 @@ A Linux tray app for checking your Claude and ChatGPT/Codex subscription limits.
 
 ![German Abo-Limits window showing demo usage for Claude, Codex A, and Codex B](docs/screenshot.png)
 
-> **Unofficial.** This project is independent of Anthropic and OpenAI. It never reads or sends your login tokens: it asks the installed Claude Code and Codex clients for their limits through their own programmatic interfaces and uses the local `opencode stats` command for spend, the same way IDE integrations do.
+> **Unofficial.** This project is independent of Anthropic and OpenAI. It never reads or sends your login tokens: it asks the installed Claude Code and Codex clients for their limits through their own programmatic interfaces and uses the local `opencode stats` command for spend and token counts, the same way IDE integrations do.
 
 ## Features
 
 - **Tray icon.** The letter identifies the subscription (`A` for Claude, `C` for Codex). The ring shows 5-hour usage, or the next longer limit if the 5-hour limit is unavailable. The highest usage across the subscription’s limits sets the color: green below 70%, orange from 70%, red from 90%.
 - **Automatic subscription selection.** The icon reflects subscriptions used in the last 10 minutes. If several are active, it picks the one with the highest usage on its ring. If none are active, it shows the most recently used subscription.
 - **Usage details.** Hover over the icon for limits and reset countdowns across subscriptions. Left-click for each plan and its status, with a progress bar, percentage, and reset time for each limit. Middle-click to refresh or right-click for the menu.
-- **Weekly spend estimate.** The window and tooltip show estimated spending for the current calendar week (Monday–Sunday) in euros, bundled by provider (DeepSeek and OpenRouter). The estimate is calculated locally from token usage and list prices; it is not a provider bill.
+- **Weekly spend and tokens.** The window and tooltip show estimated spending for the current calendar week (Monday–Sunday) in euros, bundled by provider (DeepSeek and OpenRouter). Each provider row also shows the week’s token count without cache; cache tokens are in the row tooltip. Free OpenCode Zen models appear as their own token row. Spend is calculated locally from token usage and list prices; it is not a provider bill.
 - **Multiple Codex profiles.** The app detects `~/.codex` and single-letter profiles such as `~/.codex-b` and `~/.codex-c`.
-- **Background updates.** With the window closed, the app checks activity every 10 seconds and normally refreshes each subscription every 5 minutes. After an error it waits 1 to 5 minutes before retrying. The weekly spend estimate refreshes every 5 minutes; cached figures are restored only for the current calendar week.
+- **Background updates.** With the window closed, the app checks activity every 10 seconds and normally refreshes each subscription every 5 minutes. After an error it waits 1 to 5 minutes before retrying. The weekly spend and token figures refresh every 5 minutes; cached figures are restored only for the current calendar week.
 - **Offline display.** Last known values appear dimmed when stale and are available immediately after restarting the tray.
 
 ## Requirements
@@ -28,7 +28,7 @@ A Linux tray app for checking your Claude and ChatGPT/Codex subscription limits.
 - At least one subscription login, with the client on your `PATH` or in `~/.local/bin`:
   - [Claude Code](https://docs.claude.com/en/docs/claude-code) signed in to a Claude subscription with `/login`.
   - [Codex CLI](https://github.com/openai/codex) signed in with a ChatGPT account. An API key alone is insufficient.
-- Optional for the weekly spend estimate: the `opencode` CLI on `PATH`, `zstd` for reading compressed dsh session logs, and OpenCode's local model price cache at `~/.cache/opencode/models.json`. Unreadable sources and unknown model prices appear as hints; sources without data contribute nothing, and the other sources are still counted.
+- Optional for the weekly spend and token estimates: the `opencode` CLI on `PATH`, `zstd` for reading compressed dsh session logs, and OpenCode's local model price cache at `~/.cache/opencode/models.json`. Unreadable sources and unknown model prices appear as hints; sources without data contribute nothing, and the other sources are still counted.
 
 ## Installation
 
@@ -67,18 +67,18 @@ To uninstall, run `./uninstall.sh` from the cloned folder. It stops the tray and
 | --- | --- |
 | Claude limits and plan | Starts `claude -p --safe-mode --no-session-persistence` in stream-json mode and sends the `get_usage` control request. Safe mode skips hooks, MCP servers, and plugins; no session file is written and no model request is made. |
 | Codex limits and plan | Starts `codex app-server` with `CODEX_HOME` set to the profile and calls `account/rateLimits/read`. |
-| `~/.claude/projects/` and Codex profile `sessions/` directories | Reads file modification times, Claude model names, and Codex usage-limit entries locally. For weekly spend, also reads assistant token usage and model IDs from `~/.claude/projects/**/*.jsonl`, deduplicated by response ID. |
-| OpenCode spend | Runs `opencode stats --days N --json --cost --models` for the current calendar week. Reads `~/.config/opencode/opencode.json` only for provider names and base URLs to classify custom DeepSeek/OpenRouter providers; other fields such as API keys are ignored and never stored or sent. |
-| dsh spend | Reads `assistant/message` entries (provider, model, token counts) from the latest canonical session generation per session directory (`session.vN.jsonl[.zstd]` or legacy `session.jsonl[.zstd]`) via `zstd -dc`, skipping inherited fork prefixes. |
+| `~/.claude/projects/` and Codex profile `sessions/` directories | Reads file modification times, Claude model names, and Codex usage-limit entries locally. For weekly spend and token counts, also reads assistant token usage and model IDs from `~/.claude/projects/**/*.jsonl`, deduplicated by response ID. |
+| OpenCode spend and tokens | Runs `opencode stats --days N --json --cost --models` for the current calendar week and adds up per-model costs and token counts. Reads `~/.config/opencode/opencode.json` only for provider names and base URLs to classify custom DeepSeek/OpenRouter providers; other fields such as API keys are ignored and never stored or sent. |
+| dsh spend and tokens | Reads `assistant/message` entries (provider, model, token counts) from the latest canonical session generation per session directory (`session.vN.jsonl[.zstd]` or legacy `session.jsonl[.zstd]`) via `zstd -dc`, skipping inherited fork prefixes. |
 | Model prices | Reads list prices in USD per million tokens from `~/.cache/opencode/models.json`, with built-in fallback prices for DeepSeek models and the OpenRouter free model. Unknown models are reported as unpriced instead of guessed. |
 | Exchange rate | Fetches the ECB daily reference XML at `https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml` at most every 12 hours to convert USD estimates to EUR. If the request fails, it retries after 10 minutes, keeps the last cached rate marked as stale, or falls back to USD if no rate was ever cached. |
 | `~/.claude/.credentials.json` and each Codex profile’s `auth.json` | Reads only the modification time, to retry soon after you sign in again. |
 
-- The app never holds or sends login tokens; each client authenticates, renews its tokens, and talks to its servers itself. The ECB rate request is the app’s only network request. Weekly spend figures are local estimates from token counts and list prices, not provider billing data.
+- The app never holds or sends login tokens; each client authenticates, renews its tokens, and talks to its servers itself. The ECB rate request is the app’s only network request. Weekly figures are local estimates from token counts and list prices, not provider billing data. Token counts exclude cache reads and writes from the displayed total; cache tokens are shown separately in the row tooltip.
 - Each client process ends as soon as it has answered, after 30 seconds at most.
 - Claude Code shares one usage snapshot across its processes and contacts the server at most once a minute. While it can’t reach the server, it keeps returning that snapshot for up to an hour without saying how old it is, so Claude values can look current while you’re offline.
 - The local cache at `~/.cache/claude-limits-tray/usage.json` contains profile keys, plan names, update timestamps, limit identifiers and labels, usage percentages, and reset times.
-- The local cache at `~/.cache/claude-limits-tray/spend.json` contains estimated weekly totals and per-source breakdowns by provider, the exchange rate and its date, and error/unpriced model hints. It is only restored during the calendar week it belongs to.
+- The local cache at `~/.cache/claude-limits-tray/spend.json` contains estimated weekly totals, per-source cost breakdowns by provider, token counts per provider (without cache and cache separately), the exchange rate and its date, and error/unpriced model hints. It is only restored during the calendar week it belongs to.
 
 ## Troubleshooting
 

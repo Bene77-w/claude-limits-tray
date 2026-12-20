@@ -62,6 +62,8 @@ class PresentationTest(unittest.TestCase):
         spend = p.WeeklySpend(
             week_start=0, updated_at=0,
             usd={p.DEEPSEEK: 1.0711, p.OPENROUTER: 0.0},
+            tokens={p.DEEPSEEK: 3_400_000, p.OPENROUTER: 700_000,
+                    p.OPENCODE: 35_800_000},
             usd_per_eur=1.0711, fx_date="2026-12-17",
         )
         self.assertEqual(clt.spend_amount_text(spend), "1,00 €")
@@ -110,6 +112,20 @@ class PresentationTest(unittest.TestCase):
 
         self.assertEqual(set(clt.SPEND_RGB), {p.DEEPSEEK, p.OPENROUTER})
         self.assertNotEqual(clt.SPEND_RGB[p.DEEPSEEK], clt.SPEND_RGB[p.OPENROUTER])
+        self.assertEqual(set(clt.TOKEN_RGB), {p.DEEPSEEK, p.OPENROUTER, p.OPENCODE})
+        self.assertEqual(clt.TOKEN_RGB[p.DEEPSEEK], clt.SPEND_RGB[p.DEEPSEEK])
+        self.assertEqual(clt.TOKEN_RGB[p.OPENROUTER], clt.SPEND_RGB[p.OPENROUTER])
+        self.assertEqual(clt.token_text(0), "0")
+        self.assertEqual(clt.token_text(-5), "0")
+        self.assertEqual(clt.token_text(999), "999")
+        self.assertEqual([clt.token_text(v) for v in (
+            1_000, 1_500, 39_999, 359_476, 999_999, 1_000_000, 3_400_000,
+            35_800_000, 1_260_000_000,
+        )], ["1k", "1,5k", "40k", "359k", "999k", "1 Mio", "3,4 Mio",
+             "35,8 Mio", "1,3 Mrd"])
+        self.assertEqual(clt.spend_token_summary(spend),
+                         "Tokens: DeepSeek 3,4 Mio · OpenRouter 700k · OpenCode 35,8 Mio")
+        self.assertEqual(clt.spend_token_summary(None), "Tokens: lädt …")
         self.assertNotIn("geschätzt", clt.spend_summary(spend))
         self.assertNotIn("Kurs vom", clt.CSS)
 

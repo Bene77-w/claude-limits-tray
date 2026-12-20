@@ -41,8 +41,10 @@ FX_RETRY_SECONDS = 10 * 60      # nach einem Fehlschlag nicht sofort erneut frag
 
 DEEPSEEK = "DeepSeek"
 OPENROUTER = "OpenRouter"
+OPENCODE = "OpenCode"
 SPEND_PROVIDERS = (DEEPSEEK, OPENROUTER)
-SPEND_SOURCES = ("OpenCode", "claude-dsh", "dsh")
+TOKEN_PROVIDERS = (DEEPSEEK, OPENROUTER, OPENCODE)
+SPEND_SOURCES = (OPENCODE, "claude-dsh", "dsh")
 
 ACTIVE_SECONDS = 600            # so lange gilt ein Abo nach der letzten Nutzung als "in Benutzung"
 NETWORK_RETRY_SECONDS = 60      # offline oder Client antwortet nicht rechtzeitig
@@ -75,12 +77,21 @@ class Limit:
 
 @dataclass
 class WeeklySpend:
-    """Geschätzte Ausgaben der laufenden Kalenderwoche (Mo–So), gebündelt nach Anbieter."""
+    """Geschätzte Ausgaben und Tokens der laufenden Kalenderwoche (Mo–So).
+
+    Ausgaben sind nach Anbieter gebündelt; Tokens zählen ohne Cache (Cache
+    steht separat in `cache_tokens`). OpenCode Zen (`opencode`) ist ein
+    eigener Token-Anbieter, hat aber keine Ausgaben.
+    """
 
     week_start: float
     updated_at: float
     usd: dict[str, float] = field(default_factory=lambda: {name: 0.0 for name in SPEND_PROVIDERS})
     by_source: dict[str, dict[str, float]] = field(default_factory=dict)
+    tokens: dict[str, int] = field(default_factory=lambda: {name: 0 for name in TOKEN_PROVIDERS})
+    cache_tokens: dict[str, int] = field(
+        default_factory=lambda: {name: 0 for name in TOKEN_PROVIDERS}
+    )
     usd_per_eur: float | None = None
     fx_date: str | None = None
     fx_fetched_at: float | None = None
@@ -101,6 +112,16 @@ class WeeklySpend:
 
     def total_eur(self) -> float | None:
         return self.eur()
+
+    def token_total(self, provider: str | None = None) -> int:
+        if provider is None:
+            return sum(self.tokens.get(name, 0) for name in TOKEN_PROVIDERS)
+        return self.tokens.get(provider, 0)
+
+    def cache_token_total(self, provider: str | None = None) -> int:
+        if provider is None:
+            return sum(self.cache_tokens.get(name, 0) for name in TOKEN_PROVIDERS)
+        return self.cache_tokens.get(provider, 0)
 
 
 class AuthError(RuntimeError):
@@ -948,8 +969,17 @@ def _run_opencode_stats(now: float, env: dict | None = None):
     return data
 
 
-def parse_opencode_spend(data, provider_map: dict[str, str] | None = None) -> tuple[dict[str, float], list[str]]:
+def parse_opencode_usage(data, provider_map: dict[str, str] | None = None):
+    """Kosten und Tokens aus `opencode stats --json --cost --models`.
+
+    Liefert `(kosten, tokens, cache_tokens, ohne_preis)`: Kosten je Anbieter,
+    Tokens ohne Cache (Input + Output + Reasoning) und Cache-Tokens (Lesen +
+    Schreiben) je Token-Anbieter. `opencode` (Zen) zählt zu den Tokens, nicht
+    zu den Ausgaben; unbekannte Provider-IDs werden nicht zugeordnet.
+    """
     costs = {name: 0.0 for name in SPEND_PROVIDERS}
+    tokens = {name: 0 for name in TOKEN_PROVIDERS}
+    cache_tokens = {name: 0 for name in TOKEN_PROVIDERS}
     unpriced: list[str] = []
     if not isinstance(data, dict):
         raise ValueError("opencode stats lieferte keine gültige Antwort.")
@@ -965,6 +995,18 @@ def parse_opencode_spend(data, provider_map: dict[str, str] | None = None) -> tu
         if not isinstance(provider_id, str):
             continue
         provider = mapping.get(provider_id)
+        token_provider = OPENCODE if provider_id == "opencode" else provider
+        usage = entry.get("tokens")
+        if token_provider in tokens and isinstance(usage, dict):
+            cache = usage.get("cache") if isinstance(usage.get("cache"), dict) else {}
+            tokens[token_provider] += (
+                _token_count(usage.get("input"))
+                + _token_count(usage.get("output"))
+                + _token_count(usage.get("reasoning"))
+            )
+            cache_tokens[token_provider] += (
+                _token_count(cache.get("read")) + _token_count(cache.get("write"))
+            )
         if provider is None:
             continue
         cost = entry.get("cost")
@@ -972,7 +1014,7 @@ def parse_opencode_spend(data, provider_map: dict[str, str] | None = None) -> tu
             costs[provider] += float(cost)
         else:
             unpriced.append(f"{provider} · {provider_id}/{model.get('id') or '?'}")
-    return costs, unpriced
+    return costs, tokens, cache_tokens, unpriced
 
 
 # --- Claude-Projekte (claude-dsh) -------------------------------------------
@@ -1260,9 +1302,15 @@ def scan_dsh_tokens(sessions: Path, week_start: float, week_end: float,
 
 
 def _price_tokens(source: str, tokens: dict, prices: dict,
-                  by_source: dict, unpriced: set[str]):
+                  by_source: dict, unpriced: set[str],
+                  token_target: dict[str, int] | None = None,
+                  cache_target: dict[str, int] | None = None):
     target = by_source.setdefault(source, {name: 0.0 for name in SPEND_PROVIDERS})
     for (provider, model), usage in tokens.items():
+        if token_target is not None:
+            token_target[provider] = token_target.get(provider, 0) + usage[0] + usage[1]
+        if cache_target is not None:
+            cache_target[provider] = cache_target.get(provider, 0) + usage[2] + usage[3]
         price = _lookup_price(prices, provider, model)
         if price is None:
             unpriced.add(f"{provider} · {model}")
@@ -1305,6 +1353,8 @@ def fetch_weekly_spend(
     by_source = {
         source: {name: 0.0 for name in SPEND_PROVIDERS} for source in SPEND_SOURCES
     }
+    tokens = {name: 0 for name in TOKEN_PROVIDERS}
+    cache_tokens = {name: 0 for name in TOKEN_PROVIDERS}
     errors: dict[str, str] = {}
     unpriced: set[str] = set()
 
@@ -1314,8 +1364,13 @@ def fetch_weekly_spend(
             stats = _run_opencode_stats(now_ts, env=env)
         if stats is not None:
             provider_map = load_opencode_provider_map(opencode_config)
-            costs, missing = parse_opencode_spend(stats, provider_map)
+            costs, source_tokens, source_cache, missing = parse_opencode_usage(
+                stats, provider_map
+            )
             by_source["OpenCode"] = costs
+            for name in TOKEN_PROVIDERS:
+                tokens[name] += source_tokens.get(name, 0)
+                cache_tokens[name] += source_cache.get(name, 0)
             unpriced.update(missing)
     except Exception as exc:  # noqa: BLE001 - übrige Quellen weiter auswerten
         errors["OpenCode"] = _short_text(exc)
@@ -1323,17 +1378,19 @@ def fetch_weekly_spend(
     prices = load_price_catalog(price_path)
 
     try:
-        tokens = scan_claude_tokens(claude_projects, week_start, week_end, file_cache)
-        _price_tokens("claude-dsh", tokens, prices, by_source, unpriced)
+        per_model = scan_claude_tokens(claude_projects, week_start, week_end, file_cache)
+        _price_tokens("claude-dsh", per_model, prices, by_source, unpriced,
+                      tokens, cache_tokens)
     except Exception as exc:  # noqa: BLE001
         errors["claude-dsh"] = _short_text(exc)
 
     dsh_errors: list[str] = []
     try:
-        tokens = scan_dsh_tokens(
+        per_model = scan_dsh_tokens(
             dsh_sessions, week_start, week_end, file_cache, dsh_errors
         )
-        _price_tokens("dsh", tokens, prices, by_source, unpriced)
+        _price_tokens("dsh", per_model, prices, by_source, unpriced,
+                      tokens, cache_tokens)
         if dsh_errors:
             errors["dsh"] = _short_text("; ".join(dict.fromkeys(dsh_errors)))
     except Exception as exc:  # noqa: BLE001
@@ -1351,6 +1408,8 @@ def fetch_weekly_spend(
         updated_at=now_ts,
         usd=usd,
         by_source=by_source,
+        tokens=tokens,
+        cache_tokens=cache_tokens,
         usd_per_eur=fx["usd_per_eur"],
         fx_date=fx["date"],
         fx_fetched_at=fx["fetched_at"],
@@ -1371,6 +1430,10 @@ def save_spend(spend: WeeklySpend, path: Path | None = None):
         "by_source": {
             source: {name: values.get(name, 0.0) for name in SPEND_PROVIDERS}
             for source, values in spend.by_source.items()
+        },
+        "tokens": {name: int(spend.tokens.get(name, 0)) for name in TOKEN_PROVIDERS},
+        "cache_tokens": {
+            name: int(spend.cache_tokens.get(name, 0)) for name in TOKEN_PROVIDERS
         },
         "fx": {
             "date": spend.fx_date,
@@ -1416,6 +1479,16 @@ def restore_spend(path: Path | None = None, now=None) -> WeeklySpend | None:
             by_source[str(source)] = {
                 name: max(0.0, number(values.get(name, 0.0))) for name in SPEND_PROVIDERS
             }
+    raw_tokens = payload.get("tokens") if isinstance(payload.get("tokens"), dict) else {}
+    raw_cache = (
+        payload.get("cache_tokens") if isinstance(payload.get("cache_tokens"), dict) else {}
+    )
+    tokens = {
+        name: max(0, int(number(raw_tokens.get(name, 0)))) for name in TOKEN_PROVIDERS
+    }
+    cache_tokens = {
+        name: max(0, int(number(raw_cache.get(name, 0)))) for name in TOKEN_PROVIDERS
+    }
     fx = payload.get("fx") if isinstance(payload.get("fx"), dict) else {}
     rate = number(fx.get("usd_per_eur"), 0.0)
     fetched_at = fx.get("fetched_at")
@@ -1427,6 +1500,8 @@ def restore_spend(path: Path | None = None, now=None) -> WeeklySpend | None:
         updated_at=updated_at,
         usd=usd,
         by_source=by_source,
+        tokens=tokens,
+        cache_tokens=cache_tokens,
         usd_per_eur=rate if rate > 0 else None,
         fx_date=fx.get("date") if isinstance(fx.get("date"), str) else None,
         fx_fetched_at=(float(fetched_at)
@@ -1456,6 +1531,9 @@ def demo_spend(now=None) -> WeeklySpend:
             "claude-dsh": {DEEPSEEK: 0.25, OPENROUTER: 0.0},
             "dsh": {DEEPSEEK: 0.0, OPENROUTER: 0.03},
         },
+        tokens={DEEPSEEK: 3_400_000, OPENROUTER: 700_000, OPENCODE: 35_800_000},
+        cache_tokens={DEEPSEEK: 270_000_000, OPENROUTER: 5_000_000,
+                      OPENCODE: 33_000_000},
         usd_per_eur=1.07,
         fx_date=datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d"),
         fx_fetched_at=now_ts,
