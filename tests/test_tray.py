@@ -96,8 +96,7 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(clt.spend_bar_fractions(
             p.WeeklySpend(week_start=0, updated_at=0)),
             {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
-        self.assertEqual(clt.spend_summary(spend),
-                         "Wochenausgabe: DeepSeek 1,00 € · OpenRouter 0,00 € · OpenCode 0,00 €")
+        self.assertEqual(clt.spend_summary(spend), "Wochenausgabe: 1,00 €")
         spend.errors = {"OpenCode": "kaputt"}
         self.assertTrue(clt.spend_summary(spend).endswith("(unvollständig)"))
         spend.fx_stale = True
@@ -108,7 +107,7 @@ class PresentationTest(unittest.TestCase):
         no_rate = p.WeeklySpend(week_start=0, updated_at=0,
                                 usd={p.DEEPSEEK: 1.0, p.OPENROUTER: 0.0})
         self.assertEqual(clt.spend_amount_text(no_rate), "1,00 $")
-        self.assertTrue(clt.spend_summary(no_rate).endswith("(ECB-Kurs fehlt)"))
+        self.assertEqual(clt.spend_summary(no_rate), "Wochenausgabe: 1,00 $ (ECB-Kurs fehlt)")
         self.assertEqual(clt.spend_summary(None), "Wochenausgabe: lädt …")
         self.assertEqual(clt.spend_summary(None, "kaputt"), "Wochenausgabe: Fehler: kaputt")
         tiny = p.WeeklySpend(week_start=0, updated_at=0,
@@ -128,19 +127,55 @@ class PresentationTest(unittest.TestCase):
             1_260_000_000,
         )], ["1k", "1,5k", "40k", "100k", "359k", "999k", "1 Mio", "1 Mio",
              "1 Mio", "3,4 Mio", "35,8 Mio", "999,9 Mio", "1 Mrd", "1,3 Mrd"])
-        self.assertEqual(clt.spend_row_text(spend, p.DEEPSEEK),
-                         "1,00 € · 3,4 Mio Tokens")
-        self.assertEqual(clt.spend_row_text(spend, p.OPENCODE),
-                         "0,00 € · 35,8 Mio Tokens")
-        self.assertEqual(clt.spend_row_tooltip(spend, p.DEEPSEEK),
-                         "3,4 Mio Tokens ohne Cache\nCache: 270 Mio Tokens")
-        self.assertEqual(clt.spend_row_tooltip(spend, p.OPENCODE),
-                         "35,8 Mio Tokens ohne Cache\nCache: 33 Mio Tokens")
-        self.assertEqual(clt.spend_token_summary(spend),
-                         "Tokens: DeepSeek 3,4 Mio · OpenRouter 700k · OpenCode 35,8 Mio")
+        self.assertEqual(clt.spend_bar_tooltip(spend),
+                         "DeepSeek 1,00 € · OpenRouter 0,00 € · OpenCode 0,00 €\n"
+                         "Maximum: 3,50 €")
+        self.assertEqual(clt.spend_bar_tooltip(None), "Maximum: 3,50 €")
+        self.assertEqual(
+            clt.spend_token_tooltip(spend),
+            "ohne Cache: DeepSeek 3,4 Mio · OpenRouter 700k · OpenCode 35,8 Mio\n"
+            "Cache: DeepSeek 270 Mio · OpenRouter 5 Mio · OpenCode 33 Mio",
+        )
+        self.assertEqual(clt.spend_token_summary(spend), "Tokens: 39,9 Mio")
         self.assertEqual(clt.spend_token_summary(None), "Tokens: lädt …")
         self.assertNotIn("geschätzt", clt.spend_summary(spend))
         self.assertNotIn("Kurs vom", clt.CSS)
+
+    def test_reset_text_shows_countdown_only(self):
+        reset_at = datetime.now(timezone.utc) + timedelta(hours=2, minutes=10, seconds=30)
+        limit = p.Limit("primary", "5-Stunden-Limit", 30, reset_at)
+        text = clt._reset_text(limit)
+        self.assertEqual(text, f"Wird zurückgesetzt in {clt._countdown(reset_at)}")
+        self.assertNotIn("·", text)
+        self.assertNotIn(clt._local_time(reset_at), text)
+        self.assertEqual(clt._reset_text(p.Limit("primary", "5 h", 30, None)),
+                         "Reset-Zeitpunkt unbekannt")
+
+    def test_single_refresh_status_for_all_accounts(self):
+        from types import SimpleNamespace
+
+        def account(last_update=None, error=None, refreshing=False, retry_after=0.0):
+            return SimpleNamespace(
+                last_update=last_update, error=error,
+                refreshing=refreshing, retry_after=retry_after,
+            )
+
+        now = 1000.0
+        accounts = [account(last_update=900.0), account(last_update=980.0)]
+        self.assertEqual(clt.overall_status_text(accounts, now), "Aktualisiert vor 20 s")
+        self.assertEqual(clt.footer_text(accounts, now),
+                         "Aktualisiert vor 20 s · Automatisch alle 60 s")
+        accounts[1].error = "HTTP 500"
+        accounts[1].retry_after = now + 30
+        self.assertEqual(clt.overall_status_text(accounts, now),
+                         "Aktualisiert vor 20 s · Nächster Versuch in 30 s")
+        accounts[0].error = "HTTP 500"
+        self.assertEqual(clt.overall_status_text(accounts, now),
+                         "Werte von vor 20 s · Nächster Versuch in 30 s")
+        accounts[0].refreshing = True
+        self.assertEqual(clt.overall_status_text(accounts, now), "Aktualisiere …")
+        self.assertEqual(clt.overall_status_text([], now), "")
+        self.assertEqual(clt.footer_text([], now), "Automatisch alle 60 s")
 
 
 class TimerTest(unittest.TestCase):

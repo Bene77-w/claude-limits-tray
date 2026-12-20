@@ -122,7 +122,7 @@ def _local_time(dt: datetime | None) -> str:
 def _reset_text(limit: Limit) -> str:
     if not limit.resets_at:
         return "Reset-Zeitpunkt unbekannt"
-    return f"Zurückgesetzt in {_countdown(limit.resets_at)} · {_local_time(limit.resets_at)}"
+    return f"Wird zurückgesetzt in {_countdown(limit.resets_at)}"
 
 
 def _font(px: int):
@@ -237,24 +237,33 @@ def token_text(value: int) -> str:
     return str(value)
 
 
-def spend_row_text(spend: WeeklySpend, provider: str) -> str:
-    return (f"{spend_amount_text(spend, provider)} · "
-            f"{token_text(spend.token_total(provider))} Tokens")
+def spend_bar_tooltip(spend: WeeklySpend | None) -> str:
+    maximum = f"Maximum: {_money_eur(SPEND_MAX_EUR)}"
+    if spend is None:
+        return maximum
+    breakdown = " · ".join(
+        f"{name} {spend_amount_text(spend, name)}"
+        for name in providers.SPEND_PROVIDERS
+    )
+    return f"{breakdown}\n{maximum}"
 
 
-def spend_row_tooltip(spend: WeeklySpend, provider: str) -> str:
-    return (f"{token_text(spend.token_total(provider))} Tokens ohne Cache\n"
-            f"Cache: {token_text(spend.cache_token_total(provider))} Tokens")
+def spend_token_tooltip(spend: WeeklySpend) -> str:
+    tokens = " · ".join(
+        f"{name} {token_text(spend.token_total(name))}"
+        for name in providers.TOKEN_PROVIDERS
+    )
+    cache = " · ".join(
+        f"{name} {token_text(spend.cache_token_total(name))}"
+        for name in providers.TOKEN_PROVIDERS
+    )
+    return f"ohne Cache: {tokens}\nCache: {cache}"
 
 
 def spend_token_summary(spend: WeeklySpend | None) -> str:
     if spend is None:
         return "Tokens: lädt …"
-    values = " · ".join(
-        f"{name} {token_text(spend.token_total(name))}"
-        for name in providers.TOKEN_PROVIDERS
-    )
-    return f"Tokens: {values}"
+    return f"Tokens: {token_text(spend.token_total())}"
 
 
 def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> str:
@@ -262,9 +271,6 @@ def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> 
         if extra_error:
             return f"Wochenausgabe: Fehler: {extra_error}"
         return "Wochenausgabe: lädt …"
-    values = " · ".join(
-        f"{name} {spend_amount_text(spend, name)}" for name in providers.SPEND_PROVIDERS
-    )
     flags = []
     if spend.errors or spend.unpriced or extra_error:
         flags.append("unvollständig")
@@ -273,7 +279,7 @@ def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> 
     if not spend.usd_per_eur:
         flags.append("ECB-Kurs fehlt")
     suffix = f" ({', '.join(flags)})" if flags else ""
-    return f"Wochenausgabe: {values}{suffix}"
+    return f"Wochenausgabe: {spend_amount_text(spend)}{suffix}"
 
 
 def spend_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
@@ -302,6 +308,28 @@ def spend_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
     for provider in providers.SPEND_PROVIDERS:
         fractions[provider] = visible * max(amounts[provider], 0.0) / total
     return fractions
+
+
+def overall_status_text(accounts: list[Account], now: float) -> str:
+    """Eine gemeinsame Aktualisierungsanzeige für alle Abos."""
+    if any(account.refreshing for account in accounts):
+        return "Aktualisiere …"
+    parts = []
+    updates = [account.last_update for account in accounts if account.last_update]
+    if updates:
+        label = "Werte von" if all(account.error for account in accounts) else "Aktualisiert"
+        parts.append(f"{label} vor {_duration(now - max(updates))}")
+    retries = [account.retry_after for account in accounts
+               if account.error and account.retry_after > now]
+    if retries:
+        parts.append(f"Nächster Versuch in {_duration(min(retries) - now)}")
+    return " · ".join(parts)
+
+
+def footer_text(accounts: list[Account], now: float) -> str:
+    status = overall_status_text(accounts, now)
+    auto = f"Automatisch alle {UI_REFRESH_SECONDS} s"
+    return f"{status} · {auto}" if status else auto
 
 
 # ------------------------------------------------------------------ Tray (SNI)
@@ -536,7 +564,6 @@ window.limits-card {
 .limit-name { font-weight: 600; }
 .limit-value { font-weight: bold; font-size: 1.15em; }
 .limit-reset { opacity: 0.65; font-size: 0.85em; }
-.spend-legend { font-size: 0.85em; opacity: 0.85; }
 .footer { opacity: 0.6; font-size: 0.8em; }
 .hint { opacity: 0.75; font-size: 0.85em; }
 progressbar trough { min-height: 8px; border-radius: 4px; }
@@ -708,35 +735,34 @@ class LimitsApp:
         for child in box.get_children():
             box.remove(child)
         spend = self.spend
-        block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        block.pack_start(_label("Andere", "account-title"), False, False, 0)
+
+        lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         top.pack_start(_label("Wochenausgabe", "limit-name"), True, True, 0)
         value = (spend_amount_text(spend) if spend is not None
                  else ("—" if self._spend_error else "lädt …"))
         top.pack_end(_label(value, "limit-value", 1.0), False, False, 0)
-        block.pack_start(top, False, False, 0)
-        bar = SpendBar(spend_bar_fractions(spend))
-        bar.set_tooltip_text(f"Maximum: {_money_eur(SPEND_MAX_EUR)}")
-        block.pack_start(bar, False, False, 0)
+        lines.pack_start(top, False, False, 0)
+
+        tokens_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        token_name = _label("Tokenusage", "limit-name")
+        tokens_row.pack_start(token_name, True, True, 0)
+        token_value = (token_text(spend.token_total()) if spend is not None
+                       else ("—" if self._spend_error else "lädt …"))
+        token_value_label = _label(token_value, "limit-value", 1.0)
+        tokens_row.pack_end(token_value_label, False, False, 0)
         if spend is not None:
-            legend = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            for provider in providers.SPEND_PROVIDERS:
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                r, g, b = SPEND_RGB[provider]
-                dot = _label(css="spend-legend")
-                dot.set_markup(f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span>')
-                row.pack_start(dot, False, False, 0)
-                name_label = _label(provider, "spend-legend")
-                row.pack_start(name_label, True, True, 0)
-                value_label = _label(
-                    spend_row_text(spend, provider), "spend-legend", 1.0
-                )
-                row.pack_end(value_label, False, False, 0)
-                tooltip = spend_row_tooltip(spend, provider)
-                for widget in (row, dot, name_label, value_label):
-                    widget.set_tooltip_text(tooltip)
-                legend.pack_start(row, False, False, 0)
-            block.pack_start(legend, False, False, 0)
+            tooltip = spend_token_tooltip(spend)
+            for widget in (tokens_row, token_name, token_value_label):
+                widget.set_tooltip_text(tooltip)
+        lines.pack_start(tokens_row, False, False, 0)
+
+        bar = SpendBar(spend_bar_fractions(spend))
+        bar.set_tooltip_text(spend_bar_tooltip(spend))
+        lines.pack_start(bar, False, False, 0)
+        block.pack_start(lines, False, False, 0)
         box.pack_start(block, False, False, 0)
         details = []
         if spend is not None:
@@ -859,7 +885,7 @@ class LimitsApp:
         self.sections_box.set_margin_end(16)
         outer.pack_start(self.sections_box, False, False, 0)
 
-        self.footer = _label(f"Automatisch alle {UI_REFRESH_SECONDS} s bei offenem Fenster", "footer")
+        self.footer = _label(f"Automatisch alle {UI_REFRESH_SECONDS} s", "footer")
         self.footer.set_margin_start(16)
         self.footer.set_margin_end(16)
         self.footer.set_margin_top(4)
@@ -904,11 +930,9 @@ class LimitsApp:
             error.set_line_wrap(True)
             error.set_max_width_chars(44)
             box.pack_start(error, False, False, 0)
-        status = _label(css="footer")
-        box.pack_start(status, False, False, 0)
 
         self.sections_box.pack_start(box, False, False, 0)
-        self.sections.append({"account": account, "badge": badge, "status": status, "resets": resets})
+        self.sections.append({"account": account, "badge": badge, "resets": resets})
 
     def render(self):
         for child in self.sections_box.get_children():
@@ -943,20 +967,7 @@ class LimitsApp:
                     badge.set_text(f"genutzt vor {_duration(now - account.activity)}")
                 else:
                     badge.set_text("")
-            section["status"].set_text(self._status_text(account, now))
-
-    @staticmethod
-    def _status_text(account: Account, now: float) -> str:
-        if account.refreshing:
-            return "Aktualisiere …"
-        parts = []
-        if account.error and account.retry_after > now:
-            parts.append(f"Nächster Versuch in {_duration(account.retry_after - now)}")
-        if account.last_update:
-            parts.append(
-                f"{'Werte von' if account.error else 'Aktualisiert'} vor {_duration(now - account.last_update)}"
-            )
-        return " · ".join(parts)
+        self.footer.set_text(footer_text(self.accounts, now))
 
     # --- Verhalten ------------------------------------------------------
     def _fit(self, place=True):

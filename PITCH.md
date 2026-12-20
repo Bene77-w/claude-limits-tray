@@ -31,16 +31,18 @@ gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontex
   keins → zuletzt genutzt
 - Tooltip ohne Klick: alle Abos mit Limits und Reset-Countdown, angezeigtes mit ▸
 - Popup-Fenster (Balkenfarbe je Limit nach denselben Schwellen): je Abo Plan, Status („im Tray“, „aktiv“, „genutzt vor …“), Balken je Limit,
-  Prozent, „Zurückgesetzt in …" plus Datum/Uhrzeit
+  Prozent, „Wird zurückgesetzt in …" (nur Countdown); eine gemeinsame Aktualisierungsanzeige unten
 - Linksklick öffnet, Mittelklick aktualisiert, Rechtsklick zeigt Menü
 - Menü: Fenster öffnen, Aktualisieren, Beenden
 - Automatische Aktualisierung: 60 s bei offenem Fenster, sonst 5 min je Abo; Codex zusätzlich
   live aus den Sitzungsprotokollen
 - Cache je Abo in `~/.cache/claude-limits-tray/usage.json` — Werte sind nach Neustart sofort da
-- Wochenausgaben (Mo–So) in € und Token-Mengen je Anbieter (DeepSeek, OpenRouter,
+- Wochenausgaben (Mo–So) in € und Token-Mengen im Bereich „Andere": zweite Zeile
+  „Tokenusage" mit Gesamttokens ohne Cache der getrackten Dienste (DeepSeek, OpenRouter,
   OpenCode Zen); Quellen OpenCode, claude-dsh (Claude-Projektprotokolle) und dsh
   (komprimierte Sitzungen); Anzeige in Fenster und Tooltip
-- Tokens ohne Cache neben den Ausgaben; Cache-Tokens stehen im Tooltip der Anbieterzeile
+- Gemeinsamer Ausgabenbalken mit Anbieterfarben; Anbieterwerte und Cache-Tokens stehen
+  im Tooltip von Balken bzw. Tokenusage-Zeile
 - Wochenausgaben sind geschätzt aus lokalen Nutzungsdaten und Listenpreisen
   (`~/.cache/opencode/models.json` plus DeepSeek-/Free-Fallback), kein Provider-Billing;
   unbekannte Modelle werden als Hinweis gemeldet statt geschätzt
@@ -67,7 +69,7 @@ gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontex
 
 | Datei | Zeilen | Zweck |
 |---|---:|---|
-| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1205 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
+| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1216 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
 | `~/Projekte/claude-limits-tray/providers.py` | 1630 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/Tokens/FX/Preise |
 | `~/Projekte/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/Projekte/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
@@ -136,6 +138,11 @@ Anbieterlegende statt separater Balken (Branch `feature/token-tracking`, Ausgang
 ganzen Zeile, nicht-finite Cache-Werte, Rundung bei 1 Mrd); 64 Unit-Tests; live
 geprüft (Woche ~2,00 € geschätzt; 3,5 Mio/0,7 Mio/4,2 Mio Tokens ohne Cache, rund
 268 Mio/18k/77 Mio Cache-Tokens).
+
+20.12.2026: Oberfläche auf das Wesentliche reduziert: Bereich „Andere" mit zweiter
+Zeile „Tokenusage" und Gesamttokens statt Anbieterzeilen (Anbieter- und Cache-Werte
+im Tooltip), eine gemeinsame Aktualisierungsanzeige für alle Abos, Reset nur als
+„Wird zurückgesetzt in …" ohne Datum/Uhrzeit; 66 Unit-Tests.
 
 ## Nächste Schritte (optional)
 
