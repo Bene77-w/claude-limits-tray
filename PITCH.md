@@ -42,8 +42,8 @@ gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontex
   OpenCode Zen); Quellen OpenCode, claude-dsh (Claude-Projektprotokolle) und dsh
   (komprimierte Sitzungen); Anzeige in Fenster und Tooltip
 - Gemeinsamer Ausgabenbalken bis 3,50 € und eigener, zu 100 % gefüllter Token-Anteilsbalken
-  mit denselben Anbieterfarben; Anbieterwerte und Cache-Tokens stehen im Tooltip von Balken
-  bzw. Tokenusage-Zeile
+  mit denselben Anbieterfarben und Farblegende (DeepSeek, OpenRouter, OpenCode Zen);
+  Anbieterwerte und Cache-Tokens stehen im Tooltip von Balken bzw. Tokenusage-Zeile
 - Wochenausgaben sind geschätzt aus lokalen Nutzungsdaten und Listenpreisen
   (`~/.cache/opencode/models.json` plus DeepSeek-/Free-Fallback), kein Provider-Billing;
   unbekannte Modelle werden als Hinweis gemeldet statt geschätzt
@@ -70,7 +70,7 @@ gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontex
 
 | Datei | Zeilen | Zweck |
 |---|---:|---|
-| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1239 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
+| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1256 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
 | `~/Projekte/claude-limits-tray/providers.py` | 1630 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/Tokens/FX/Preise |
 | `~/Projekte/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/Projekte/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
@@ -145,7 +145,7 @@ Zeile „Tokenusage" und Gesamttokens statt Anbieterzeilen (Anbieter- und Cache-
 im Tooltip), eine gemeinsame Aktualisierungsanzeige für alle Abos, Reset nur als
 „Wird zurückgesetzt in …" ohne Datum/Uhrzeit; 66 Unit-Tests. Danach Ausgabenbalken
 wieder direkt unter Wochenausgabe und eigener Token-Anteilsbalken zu 100 % unter
-Tokenusage.
+Tokenusage. Farblegende im Bereich Andere ergänzt (Grau = OpenCode Zen).
 
 ## Nächste Schritte (optional)
 

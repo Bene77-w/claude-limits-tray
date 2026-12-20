@@ -73,6 +73,11 @@ SPEND_RGB = {
     providers.OPENROUTER: (67, 180, 138), # eher grünlich, ähnliche Sättigung
     providers.OPENCODE: (146, 148, 158),  # neutral für OpenCode Zen
 }
+PROVIDER_DISPLAY = {
+    providers.DEEPSEEK: "DeepSeek",
+    providers.OPENROUTER: "OpenRouter",
+    providers.OPENCODE: "OpenCode Zen",
+}
 
 
 # ------------------------------------------------------------------- Darstellung
@@ -242,7 +247,7 @@ def spend_bar_tooltip(spend: WeeklySpend | None) -> str:
     if spend is None:
         return maximum
     breakdown = " · ".join(
-        f"{name} {spend_amount_text(spend, name)}"
+        f"{PROVIDER_DISPLAY[name]} {spend_amount_text(spend, name)}"
         for name in providers.SPEND_PROVIDERS
     )
     return f"{breakdown}\n{maximum}"
@@ -250,11 +255,11 @@ def spend_bar_tooltip(spend: WeeklySpend | None) -> str:
 
 def spend_token_tooltip(spend: WeeklySpend) -> str:
     tokens = " · ".join(
-        f"{name} {token_text(spend.token_total(name))}"
+        f"{PROVIDER_DISPLAY[name]} {token_text(spend.token_total(name))}"
         for name in providers.TOKEN_PROVIDERS
     )
     cache = " · ".join(
-        f"{name} {token_text(spend.cache_token_total(name))}"
+        f"{PROVIDER_DISPLAY[name]} {token_text(spend.cache_token_total(name))}"
         for name in providers.TOKEN_PROVIDERS
     )
     return f"ohne Cache: {tokens}\nCache: {cache}"
@@ -581,6 +586,7 @@ window.limits-card {
 .limit-name { font-weight: 600; }
 .limit-value { font-weight: bold; font-size: 1.15em; }
 .limit-reset { opacity: 0.65; font-size: 0.85em; }
+.spend-legend { font-size: 0.85em; opacity: 0.85; }
 .footer { opacity: 0.6; font-size: 0.8em; }
 .hint { opacity: 0.75; font-size: 0.85em; }
 progressbar trough { min-height: 8px; border-radius: 4px; }
@@ -782,9 +788,20 @@ class LimitsApp:
                 widget.set_tooltip_text(tooltip)
         token_group.pack_start(token_bar, False, False, 0)
 
+        legend = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        for provider in providers.SPEND_PROVIDERS:
+            r, g, b = SPEND_RGB[provider]
+            item = _label(css="spend-legend")
+            item.set_markup(
+                f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span> '
+                f"{GLib.markup_escape_text(PROVIDER_DISPLAY[provider])}"
+            )
+            legend.pack_start(item, False, False, 0)
+
         metrics = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         metrics.pack_start(spend_group, False, False, 0)
         metrics.pack_start(token_group, False, False, 0)
+        metrics.pack_start(legend, False, False, 0)
         block.pack_start(metrics, False, False, 0)
         box.pack_start(block, False, False, 0)
         details = []

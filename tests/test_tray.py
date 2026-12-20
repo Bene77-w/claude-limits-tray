@@ -142,13 +142,17 @@ class PresentationTest(unittest.TestCase):
         )], ["1k", "1,5k", "40k", "100k", "359k", "999k", "1 Mio", "1 Mio",
              "1 Mio", "3,4 Mio", "35,8 Mio", "999,9 Mio", "1 Mrd", "1,3 Mrd"])
         self.assertEqual(clt.spend_bar_tooltip(spend),
-                         "DeepSeek 1,00 € · OpenRouter 0,00 € · OpenCode 0,00 €\n"
+                         "DeepSeek 1,00 € · OpenRouter 0,00 € · OpenCode Zen 0,00 €\n"
                          "Maximum: 3,50 €")
         self.assertEqual(clt.spend_bar_tooltip(None), "Maximum: 3,50 €")
         self.assertEqual(
             clt.spend_token_tooltip(spend),
-            "ohne Cache: DeepSeek 3,4 Mio · OpenRouter 700k · OpenCode 35,8 Mio\n"
-            "Cache: DeepSeek 270 Mio · OpenRouter 5 Mio · OpenCode 33 Mio",
+            "ohne Cache: DeepSeek 3,4 Mio · OpenRouter 700k · OpenCode Zen 35,8 Mio\n"
+            "Cache: DeepSeek 270 Mio · OpenRouter 5 Mio · OpenCode Zen 33 Mio",
+        )
+        self.assertEqual(
+            [clt.PROVIDER_DISPLAY[name] for name in p.SPEND_PROVIDERS],
+            ["DeepSeek", "OpenRouter", "OpenCode Zen"],
         )
         self.assertEqual(clt.spend_token_summary(spend), "Tokens: 39,9 Mio")
         self.assertEqual(clt.spend_token_summary(None), "Tokens: lädt …")
