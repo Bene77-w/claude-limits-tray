@@ -310,6 +310,23 @@ def spend_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
     return fractions
 
 
+def token_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
+    """Anteile (0..1) der Tokens je Anbieter; Summe 1 bei vorhandenen Tokens."""
+    fractions = {provider: 0.0 for provider in providers.TOKEN_PROVIDERS}
+    if spend is None:
+        return fractions
+    counts = {
+        provider: max(0, spend.token_total(provider))
+        for provider in providers.TOKEN_PROVIDERS
+    }
+    total = sum(counts.values())
+    if total <= 0:
+        return fractions
+    for provider, count in counts.items():
+        fractions[provider] = count / total
+    return fractions
+
+
 def overall_status_text(accounts: list[Account], now: float) -> str:
     """Eine gemeinsame Aktualisierungsanzeige für alle Abos."""
     if any(account.refreshing for account in accounts):
@@ -582,8 +599,8 @@ def _label(text="", css=None, xalign=0.0) -> Gtk.Label:
     return label
 
 
-class SpendBar(Gtk.DrawingArea):
-    """Gemeinsamer Balken für DeepSeek- und OpenRouter-Anteile."""
+class SegmentBar(Gtk.DrawingArea):
+    """Segmentierter Balken für Anbieteranteile (Ausgaben oder Tokens)."""
 
     def __init__(self, fractions: dict[str, float] | None = None):
         super().__init__()
@@ -738,14 +755,18 @@ class LimitsApp:
         block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         block.pack_start(_label("Andere", "account-title"), False, False, 0)
 
-        lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        spend_group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         top.pack_start(_label("Wochenausgabe", "limit-name"), True, True, 0)
         value = (spend_amount_text(spend) if spend is not None
                  else ("—" if self._spend_error else "lädt …"))
         top.pack_end(_label(value, "limit-value", 1.0), False, False, 0)
-        lines.pack_start(top, False, False, 0)
+        spend_group.pack_start(top, False, False, 0)
+        spend_bar = SegmentBar(spend_bar_fractions(spend))
+        spend_bar.set_tooltip_text(spend_bar_tooltip(spend))
+        spend_group.pack_start(spend_bar, False, False, 0)
 
+        token_group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         tokens_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         token_name = _label("Tokenusage", "limit-name")
         tokens_row.pack_start(token_name, True, True, 0)
@@ -753,16 +774,18 @@ class LimitsApp:
                        else ("—" if self._spend_error else "lädt …"))
         token_value_label = _label(token_value, "limit-value", 1.0)
         tokens_row.pack_end(token_value_label, False, False, 0)
+        token_group.pack_start(tokens_row, False, False, 0)
+        token_bar = SegmentBar(token_bar_fractions(spend))
         if spend is not None:
             tooltip = spend_token_tooltip(spend)
-            for widget in (tokens_row, token_name, token_value_label):
+            for widget in (tokens_row, token_name, token_value_label, token_bar):
                 widget.set_tooltip_text(tooltip)
-        lines.pack_start(tokens_row, False, False, 0)
+        token_group.pack_start(token_bar, False, False, 0)
 
-        bar = SpendBar(spend_bar_fractions(spend))
-        bar.set_tooltip_text(spend_bar_tooltip(spend))
-        lines.pack_start(bar, False, False, 0)
-        block.pack_start(lines, False, False, 0)
+        metrics = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        metrics.pack_start(spend_group, False, False, 0)
+        metrics.pack_start(token_group, False, False, 0)
+        block.pack_start(metrics, False, False, 0)
         box.pack_start(block, False, False, 0)
         details = []
         if spend is not None:

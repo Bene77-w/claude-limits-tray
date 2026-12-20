@@ -41,8 +41,9 @@ gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontex
   „Tokenusage" mit Gesamttokens ohne Cache der getrackten Dienste (DeepSeek, OpenRouter,
   OpenCode Zen); Quellen OpenCode, claude-dsh (Claude-Projektprotokolle) und dsh
   (komprimierte Sitzungen); Anzeige in Fenster und Tooltip
-- Gemeinsamer Ausgabenbalken mit Anbieterfarben; Anbieterwerte und Cache-Tokens stehen
-  im Tooltip von Balken bzw. Tokenusage-Zeile
+- Gemeinsamer Ausgabenbalken bis 3,50 € und eigener, zu 100 % gefüllter Token-Anteilsbalken
+  mit denselben Anbieterfarben; Anbieterwerte und Cache-Tokens stehen im Tooltip von Balken
+  bzw. Tokenusage-Zeile
 - Wochenausgaben sind geschätzt aus lokalen Nutzungsdaten und Listenpreisen
   (`~/.cache/opencode/models.json` plus DeepSeek-/Free-Fallback), kein Provider-Billing;
   unbekannte Modelle werden als Hinweis gemeldet statt geschätzt
@@ -69,7 +70,7 @@ gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontex
 
 | Datei | Zeilen | Zweck |
 |---|---:|---|
-| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1216 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
+| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1239 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
 | `~/Projekte/claude-limits-tray/providers.py` | 1630 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/Tokens/FX/Preise |
 | `~/Projekte/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/Projekte/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
@@ -142,7 +143,9 @@ geprüft (Woche ~2,00 € geschätzt; 3,5 Mio/0,7 Mio/4,2 Mio Tokens ohne Cache,
 20.12.2026: Oberfläche auf das Wesentliche reduziert: Bereich „Andere" mit zweiter
 Zeile „Tokenusage" und Gesamttokens statt Anbieterzeilen (Anbieter- und Cache-Werte
 im Tooltip), eine gemeinsame Aktualisierungsanzeige für alle Abos, Reset nur als
-„Wird zurückgesetzt in …" ohne Datum/Uhrzeit; 66 Unit-Tests.
+„Wird zurückgesetzt in …" ohne Datum/Uhrzeit; 66 Unit-Tests. Danach Ausgabenbalken
+wieder direkt unter Wochenausgabe und eigener Token-Anteilsbalken zu 100 % unter
+Tokenusage.
 
 ## Nächste Schritte (optional)
 

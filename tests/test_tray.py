@@ -96,6 +96,20 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(clt.spend_bar_fractions(
             p.WeeklySpend(week_start=0, updated_at=0)),
             {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
+        token_fractions = clt.token_bar_fractions(spend)
+        self.assertAlmostEqual(token_fractions[p.DEEPSEEK], 3_400_000 / 39_900_000)
+        self.assertAlmostEqual(token_fractions[p.OPENROUTER], 700_000 / 39_900_000)
+        self.assertAlmostEqual(token_fractions[p.OPENCODE], 35_800_000 / 39_900_000)
+        self.assertAlmostEqual(sum(token_fractions.values()), 1.0)
+        self.assertEqual(clt.token_bar_fractions(None),
+                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
+        self.assertEqual(clt.token_bar_fractions(
+            p.WeeklySpend(week_start=0, updated_at=0)),
+            {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
+        empty = p.WeeklySpend(week_start=0, updated_at=0,
+                              tokens={p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(clt.token_bar_fractions(empty),
+                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
         self.assertEqual(clt.spend_summary(spend), "Wochenausgabe: 1,00 €")
         spend.errors = {"OpenCode": "kaputt"}
         self.assertTrue(clt.spend_summary(spend).endswith("(unvollständig)"))
