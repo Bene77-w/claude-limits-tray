@@ -247,6 +247,28 @@ class ClaudeActivityTest(TempDirTest):
                         + json.dumps({"toolUseResult": "x" * (600 * 1024)}) + "\n")
         self.assertEqual(p.ClaudeAccount(projects=self.dir).scan_activity(), path.stat().st_mtime)
 
+    def test_model_split_by_read_block(self):
+        path = self.dir / "proj" / "split.jsonl"
+        path.parent.mkdir(exist_ok=True)
+        # Der letzte Leseblock beginnt mitten im Modellnamen
+        path.write_text(json.dumps({"message": {"model": "claude-opus-5-5"}}) + "\n"
+                        + "x" * (p.TAIL_BYTES - 10))
+        self.assertEqual(p.ClaudeAccount(projects=self.dir).scan_activity(), path.stat().st_mtime)
+
+    def test_empty_model_does_not_hide_last_model(self):
+        path = self.dir / "proj" / "empty.jsonl"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"message": {"model": "claude-opus-5-5"}}) + "\n"
+                        + json.dumps({"message": {"model": ""}}) + "\n")
+        self.assertEqual(p.ClaudeAccount(projects=self.dir).scan_activity(), path.stat().st_mtime)
+
+    def test_search_for_model_stops_at_read_limit(self):
+        path = self.dir / "proj" / "huge.jsonl"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"message": {"model": "claude-opus-5-5"}}) + "\n"
+                        + "x" * (5 * 1024 * 1024))
+        self.assertIsNone(p.ClaudeAccount(projects=self.dir).scan_activity())
+
     def test_none_without_claude(self):
         self.session("b", "deepseek-flash", 10)
         self.assertIsNone(p.ClaudeAccount(projects=self.dir).scan_activity())

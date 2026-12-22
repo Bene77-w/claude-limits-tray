@@ -200,20 +200,11 @@ def account_summary(account: Account) -> str:
     return f"{account.title}: {values}{' (veraltet)' if account.error else ''}"
 
 
-def _german_number(value: float) -> str:
-    return f"{value:,.2f}".replace(",", "\0").replace(".", ",").replace("\0", ".")
-
-
-def _money_eur(value: float) -> str:
+def _money(value: float, unit: str) -> str:
     if 0 < value < 0.005:
-        return "< 0,01 €"
-    return f"{_german_number(value)} €"
-
-
-def _money_usd(value: float) -> str:
-    if 0 < value < 0.005:
-        return "< 0,01 $"
-    return f"{_german_number(value)} $"
+        return f"< 0,01 {unit}"
+    number = f"{value:,.2f}".replace(",", "\0").replace(".", ",").replace("\0", ".")
+    return f"{number} {unit}"
 
 
 def spend_amount_text(spend: WeeklySpend, provider: str | None = None) -> str:
@@ -221,7 +212,7 @@ def spend_amount_text(spend: WeeklySpend, provider: str | None = None) -> str:
         eur, usd = spend.total_eur(), spend.total_usd()
     else:
         eur, usd = spend.eur(provider), spend.usd.get(provider, 0.0)
-    return _money_eur(eur) if eur is not None else _money_usd(usd)
+    return _money(eur, "€") if eur is not None else _money(usd, "$")
 
 
 def _short_count(value: float) -> str:
@@ -243,7 +234,7 @@ def token_text(value: int) -> str:
 
 
 def spend_bar_tooltip(spend: WeeklySpend | None) -> str:
-    maximum = f"Maximum: {_money_eur(SPEND_MAX_EUR)}"
+    maximum = f"Maximum: {_money(SPEND_MAX_EUR, '€')}"
     if spend is None:
         return maximum
     breakdown = " · ".join(
@@ -254,15 +245,13 @@ def spend_bar_tooltip(spend: WeeklySpend | None) -> str:
 
 
 def spend_token_tooltip(spend: WeeklySpend) -> str:
-    tokens = " · ".join(
-        f"{PROVIDER_DISPLAY[name]} {token_text(spend.token_total(name))}"
-        for name in providers.TOKEN_PROVIDERS
-    )
-    cache = " · ".join(
-        f"{PROVIDER_DISPLAY[name]} {token_text(spend.cache_token_total(name))}"
-        for name in providers.TOKEN_PROVIDERS
-    )
-    return f"ohne Cache: {tokens}\nCache: {cache}"
+    def line(label, totals):
+        values = " · ".join(
+            f"{PROVIDER_DISPLAY[name]} {token_text(totals(name))}"
+            for name in providers.SPEND_PROVIDERS
+        )
+        return f"{label}: {values}"
+    return f"{line('ohne Cache', spend.token_total)}\n{line('Cache', spend.cache_token_total)}"
 
 
 def spend_token_summary(spend: WeeklySpend | None) -> str:
@@ -276,15 +265,21 @@ def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> 
         if extra_error:
             return f"Wochenausgabe: Fehler: {extra_error}"
         return "Wochenausgabe: lädt …"
-    flags = []
-    if spend.errors or spend.unpriced or extra_error:
-        flags.append("unvollständig")
-    if spend.fx_stale:
-        flags.append("Kurs veraltet")
-    if not spend.usd_per_eur:
-        flags.append("ECB-Kurs fehlt")
+    flags = [label for bad, label in (
+        (spend.errors or spend.unpriced or extra_error, "unvollständig"),
+        (spend.fx_stale, "Kurs veraltet"),
+        (not spend.usd_per_eur, "ECB-Kurs fehlt"),
+    ) if bad]
     suffix = f" ({', '.join(flags)})" if flags else ""
     return f"Wochenausgabe: {spend_amount_text(spend)}{suffix}"
+
+
+def _fractions(amounts: dict[str, float], maximum: float | None = None) -> dict[str, float]:
+    total = sum(amounts.values())
+    if total <= 0:
+        return {provider: 0.0 for provider in providers.SPEND_PROVIDERS}
+    scale = min(total / maximum, 1.0) if maximum else 1.0
+    return {provider: scale * amount / total for provider, amount in amounts.items()}
 
 
 def spend_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
@@ -293,43 +288,23 @@ def spend_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
     Die Summe der Anbieteranteile entspricht der Gesamtausgabe geteilt durch
     das Maximum (bei Überschreitung auf 1 begrenzt).
     """
-    fractions = {provider: 0.0 for provider in providers.SPEND_PROVIDERS}
     if spend is None:
-        return fractions
-    if spend.usd_per_eur:
-        amounts = {
-            provider: spend.usd.get(provider, 0.0) / spend.usd_per_eur
-            for provider in providers.SPEND_PROVIDERS
-        }
-    else:
-        amounts = {
-            provider: spend.usd.get(provider, 0.0)
-            for provider in providers.SPEND_PROVIDERS
-        }
-    total = sum(max(0.0, value) for value in amounts.values())
-    if total <= 0:
-        return fractions
-    visible = min(total / SPEND_MAX_EUR, 1.0)
-    for provider in providers.SPEND_PROVIDERS:
-        fractions[provider] = visible * max(amounts[provider], 0.0) / total
-    return fractions
+        return _fractions({})
+    rate = spend.usd_per_eur or 1.0
+    return _fractions({
+        provider: max(0.0, spend.usd.get(provider, 0.0) / rate)
+        for provider in providers.SPEND_PROVIDERS
+    }, SPEND_MAX_EUR)
 
 
 def token_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
     """Anteile (0..1) der Tokens je Anbieter; Summe 1 bei vorhandenen Tokens."""
-    fractions = {provider: 0.0 for provider in providers.TOKEN_PROVIDERS}
     if spend is None:
-        return fractions
-    counts = {
+        return _fractions({})
+    return _fractions({
         provider: max(0, spend.token_total(provider))
-        for provider in providers.TOKEN_PROVIDERS
-    }
-    total = sum(counts.values())
-    if total <= 0:
-        return fractions
-    for provider, count in counts.items():
-        fractions[provider] = count / total
-    return fractions
+        for provider in providers.SPEND_PROVIDERS
+    })
 
 
 def overall_status_text(accounts: list[Account], now: float) -> str:
@@ -414,9 +389,7 @@ class StatusNotifierItem(dbus.service.Object):
     def Get(self, interface_name, property_name):
         props = self._props()
         if property_name not in props:
-            raise dbus.exceptions.DBusException(
-                f"Unknown property {property_name}", name="org.freedesktop.DBus.Error.InvalidArgs"
-            )
+            raise _invalid_args(f"Unknown property {property_name}")
         return props[property_name]
 
     @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
@@ -574,11 +547,7 @@ class Menu(dbus.service.Object):
 # ----------------------------------------------------------------------- App
 
 CSS = """
-window.limits-card {
-  background-color: @theme_bg_color;
-  border-radius: 12px;
-  border: 1px solid alpha(@theme_fg_color, 0.18);
-}
+window.limits-card { background-color: @theme_bg_color; border-radius: 12px; border: 1px solid alpha(@theme_fg_color, 0.18); }
 .limits-title { font-weight: bold; font-size: 1.02em; }
 .account-title { font-weight: bold; }
 .account-badge { opacity: 0.65; font-size: 0.85em; }
@@ -589,20 +558,60 @@ window.limits-card {
 .spend-legend { font-size: 0.85em; opacity: 0.85; }
 .footer { opacity: 0.6; font-size: 0.8em; }
 .hint { opacity: 0.75; font-size: 0.85em; }
-progressbar trough { min-height: 8px; border-radius: 4px; }
-progressbar progress { min-height: 8px; border-radius: 4px; }
+progressbar trough, progressbar progress { min-height: 8px; border-radius: 4px; }
 """ + "".join(
     f"progressbar.{name} progress {{ background-color: #{r:02x}{g:02x}{b:02x}; }}\n"
     for name, (r, g, b) in LEVEL_RGB.items()
 )
 
 
-def _label(text="", css=None, xalign=0.0) -> Gtk.Label:
+def _rounded_path(cr, w: float, h: float, radius: float):
+    cr.new_sub_path()
+    cr.arc(w - radius, radius, radius, -math.pi / 2, 0)
+    cr.arc(w - radius, h - radius, radius, 0, math.pi / 2)
+    cr.arc(radius, h - radius, radius, math.pi / 2, math.pi)
+    cr.arc(radius, radius, radius, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def _lookup_color(widget, name: str, fallback: str) -> Gdk.RGBA:
+    ok, color = widget.get_style_context().lookup_color(name)
+    if not ok:
+        color = Gdk.RGBA()
+        color.parse(fallback)
+    return color
+
+
+def _margins(widget, start=0, end=0, top=0, bottom=0):
+    for side, value in (("start", start), ("end", end), ("top", top), ("bottom", bottom)):
+        getattr(widget, f"set_margin_{side}")(value)
+
+
+def _label(text="", css=None, xalign=0.0, width: int | None = None) -> Gtk.Label:
     label = Gtk.Label(label=text)
     label.set_xalign(xalign)
     if css:
         label.get_style_context().add_class(css)
+    if width:
+        label.set_line_wrap(True)
+        label.set_max_width_chars(width)
     return label
+
+
+def _bar_group(title: str, value: str, bar, tooltip: str | None = None) -> Gtk.Box:
+    """Zeile mit Beschriftung, Wert und Balken darunter."""
+    group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    name = _label(title, "limit-name")
+    row.pack_start(name, True, True, 0)
+    value_label = _label(value, "limit-value", 1.0)
+    row.pack_end(value_label, False, False, 0)
+    group.pack_start(row, False, False, 0)
+    group.pack_start(bar, False, False, 0)
+    if tooltip:
+        for widget in (row, name, value_label, bar):
+            widget.set_tooltip_text(tooltip)
+    return group
 
 
 class SegmentBar(Gtk.DrawingArea):
@@ -620,19 +629,10 @@ class SegmentBar(Gtk.DrawingArea):
         w, h = alloc.width, alloc.height
         if w <= 0 or h <= 0:
             return False
-        radius = min(h / 2.0, 4.0)
-        cr.new_sub_path()
-        cr.arc(w - radius, radius, radius, -math.pi / 2, 0)
-        cr.arc(w - radius, h - radius, radius, 0, math.pi / 2)
-        cr.arc(radius, h - radius, radius, math.pi / 2, math.pi)
-        cr.arc(radius, radius, radius, math.pi, 3 * math.pi / 2)
-        cr.close_path()
+        _rounded_path(cr, w, h, min(h / 2.0, 4.0))
         cr.save()
         cr.clip()
-        ok, fg = widget.get_style_context().lookup_color("theme_fg_color")
-        if not ok:
-            fg = Gdk.RGBA()
-            fg.parse("#888888")
+        fg = _lookup_color(widget, "theme_fg_color", "#888888")
         cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.14)
         cr.paint()
         x = 0.0
@@ -652,7 +652,6 @@ class SegmentBar(Gtk.DrawingArea):
 
 class LimitsApp:
     def __init__(self, bus, accounts: list[Account], demo=False):
-        self.bus = bus
         self.accounts = accounts
         self.demo = demo
         if not demo:
@@ -687,21 +686,23 @@ class LimitsApp:
             self.refresh_spend()
 
     # --- Daten ----------------------------------------------------------
+    @staticmethod
+    def _run_async(task, done):
+        def work():
+            try:
+                result = task()
+            except Exception as exc:  # noqa: BLE001 - Fehler gehören in die Oberfläche
+                GLib.idle_add(done, None, exc)
+            else:
+                GLib.idle_add(done, result, None)
+        threading.Thread(target=work, daemon=True).start()
+
     def refresh(self, account: Account):
         if account.refreshing:
             return
         account.refreshing = True
         self._tick()
-
-        def work():
-            try:
-                result = account.fetch()
-            except Exception as exc:  # noqa: BLE001 - jeder Fehler soll im Fenster sichtbar werden
-                GLib.idle_add(self._apply, account, None, exc)
-            else:
-                GLib.idle_add(self._apply, account, result, None)
-
-        threading.Thread(target=work, daemon=True).start()
+        self._run_async(account.fetch, lambda result, exc: self._apply(account, result, exc))
 
     def _apply(self, account: Account, result, exc):
         account.refreshing = False
@@ -723,16 +724,10 @@ class LimitsApp:
             self._spend_error = None
             self._render_spend()
         self._spend_refreshing = True
-
-        def work():
-            try:
-                result = providers.fetch_weekly_spend(file_cache=self._spend_file_cache)
-            except Exception as exc:  # noqa: BLE001 - Ausgaben dürfen das Tray nicht stoppen
-                GLib.idle_add(self._apply_spend, None, exc)
-            else:
-                GLib.idle_add(self._apply_spend, result, None)
-
-        threading.Thread(target=work, daemon=True).start()
+        self._run_async(
+            lambda: providers.fetch_weekly_spend(file_cache=self._spend_file_cache),
+            self._apply_spend,
+        )
 
     def _apply_spend(self, spend, exc):
         self._spend_refreshing = False
@@ -760,33 +755,16 @@ class LimitsApp:
         spend = self.spend
         block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         block.pack_start(_label("Andere", "account-title"), False, False, 0)
-
-        spend_group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        top.pack_start(_label("Wochenausgabe", "limit-name"), True, True, 0)
-        value = (spend_amount_text(spend) if spend is not None
-                 else ("—" if self._spend_error else "lädt …"))
-        top.pack_end(_label(value, "limit-value", 1.0), False, False, 0)
-        spend_group.pack_start(top, False, False, 0)
-        spend_bar = SegmentBar(spend_bar_fractions(spend))
-        spend_bar.set_tooltip_text(spend_bar_tooltip(spend))
-        spend_group.pack_start(spend_bar, False, False, 0)
-
-        token_group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        tokens_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        token_name = _label("Tokenusage", "limit-name")
-        tokens_row.pack_start(token_name, True, True, 0)
-        token_value = (token_text(spend.token_total()) if spend is not None
-                       else ("—" if self._spend_error else "lädt …"))
-        token_value_label = _label(token_value, "limit-value", 1.0)
-        tokens_row.pack_end(token_value_label, False, False, 0)
-        token_group.pack_start(tokens_row, False, False, 0)
-        token_bar = SegmentBar(token_bar_fractions(spend))
-        if spend is not None:
-            tooltip = spend_token_tooltip(spend)
-            for widget in (tokens_row, token_name, token_value_label, token_bar):
-                widget.set_tooltip_text(tooltip)
-        token_group.pack_start(token_bar, False, False, 0)
+        loading = "—" if self._spend_error else "lädt …"
+        spend_group = _bar_group(
+            "Wochenausgabe", spend_amount_text(spend) if spend is not None else loading,
+            SegmentBar(spend_bar_fractions(spend)), spend_bar_tooltip(spend),
+        )
+        token_group = _bar_group(
+            "Tokenusage", token_text(spend.token_total()) if spend is not None else loading,
+            SegmentBar(token_bar_fractions(spend)),
+            spend_token_tooltip(spend) if spend is not None else None,
+        )
 
         legend = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         for provider in providers.SPEND_PROVIDERS:
@@ -798,11 +776,9 @@ class LimitsApp:
             )
             legend.pack_start(item, False, False, 0)
 
-        metrics = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        metrics.pack_start(spend_group, False, False, 0)
-        metrics.pack_start(token_group, False, False, 0)
-        metrics.pack_start(legend, False, False, 0)
-        block.pack_start(metrics, False, False, 0)
+        block.pack_start(spend_group, False, False, 0)
+        block.pack_start(token_group, False, False, 0)
+        block.pack_start(legend, False, False, 0)
         box.pack_start(block, False, False, 0)
         details = []
         if spend is not None:
@@ -812,10 +788,7 @@ class LimitsApp:
         if self._spend_error:
             details.append(self._spend_error)
         if details:
-            hint = _label("; ".join(details), "hint")
-            hint.set_line_wrap(True)
-            hint.set_max_width_chars(46)
-            box.pack_start(hint, False, False, 0)
+            box.pack_start(_label("; ".join(details), "hint", width=46), False, False, 0)
         separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
         box.pack_start(separator, False, False, 4)
         box.show_all()
@@ -865,13 +838,11 @@ class LimitsApp:
 
     # --- UI -------------------------------------------------------------
     def _build_window(self):
-        self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self.win.set_title(APP_TITLE)
-        self.win.set_skip_taskbar_hint(True)
-        self.win.set_skip_pager_hint(True)
+        self.win = Gtk.Window(
+            type=Gtk.WindowType.TOPLEVEL, title=APP_TITLE, skip_taskbar_hint=True,
+            skip_pager_hint=True, decorated=False, border_width=0,
+        )
         self.win.set_position(Gtk.WindowPosition.NONE)
-        self.win.set_border_width(0)
-        self.win.set_decorated(False)
         self.win.set_keep_above(True)
         visual = self.win.get_screen().get_rgba_visual()
         if visual is not None:
@@ -895,41 +866,34 @@ class LimitsApp:
         self.outer = outer
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        header.set_margin_start(16)
-        header.set_margin_end(10)
-        header.set_margin_top(10)
-        header.set_margin_bottom(4)
+        _margins(header, 16, 10, 10, 4)
         header.set_size_request(-1, 30)
         header.connect("button-press-event", self._start_drag)
         header.pack_start(_label(APP_TITLE, "limits-title"), True, True, 0)
-        refresh_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
-        refresh_button.set_relief(Gtk.ReliefStyle.NONE)
-        refresh_button.set_tooltip_text("Alle aktualisieren")
-        refresh_button.connect("clicked", lambda *_: self.force_refresh())
-        header.pack_end(refresh_button, False, False, 0)
-        close_button = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
-        close_button.set_relief(Gtk.ReliefStyle.NONE)
-        close_button.set_tooltip_text("Schließen")
-        close_button.connect("clicked", self._hide_window)
-        header.pack_end(close_button, False, False, 0)
+
+        def button(icon, tooltip, handler):
+            widget = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+            widget.set_relief(Gtk.ReliefStyle.NONE)
+            widget.set_tooltip_text(tooltip)
+            widget.connect("clicked", handler)
+            return widget
+
+        header.pack_end(button("view-refresh-symbolic", "Alle aktualisieren",
+                               lambda *_: self.force_refresh()), False, False, 0)
+        header.pack_end(button("window-close-symbolic", "Schließen", self._hide_window),
+                        False, False, 0)
         outer.pack_start(header, False, False, 0)
 
         self.spend_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.spend_box.set_margin_start(16)
-        self.spend_box.set_margin_end(16)
-        self.spend_box.set_margin_top(4)
+        _margins(self.spend_box, 16, 16, 4, 0)
         outer.pack_start(self.spend_box, False, False, 0)
 
         self.sections_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.sections_box.set_margin_start(16)
-        self.sections_box.set_margin_end(16)
+        _margins(self.sections_box, 16, 16)
         outer.pack_start(self.sections_box, False, False, 0)
 
         self.footer = _label(f"Automatisch alle {UI_REFRESH_SECONDS} s", "footer")
-        self.footer.set_margin_start(16)
-        self.footer.set_margin_end(16)
-        self.footer.set_margin_top(4)
-        self.footer.set_margin_bottom(12)
+        _margins(self.footer, 16, 16, 4, 12)
         outer.pack_start(self.footer, False, False, 0)
 
         self.win.add(outer)
@@ -949,27 +913,20 @@ class LimitsApp:
         rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         resets = []
         for limit in account.limits:
-            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            top.pack_start(_label(limit.label, "limit-name"), True, True, 0)
-            top.pack_end(_label(f"{limit.percent:.0f} %", "limit-value", 1.0), False, False, 0)
             bar = Gtk.ProgressBar()
             bar.set_fraction(min(limit.percent, 100.0) / 100.0)
             bar.get_style_context().add_class(_level(limit.percent))
             reset = _label(_reset_text(limit), "limit-reset")
             resets.append((limit, reset))
-            for widget in (top, bar, reset):
-                row.pack_start(widget, False, False, 0)
+            row = _bar_group(limit.label, f"{limit.percent:.0f} %", bar)
+            row.pack_start(reset, False, False, 0)
             rows.pack_start(row, False, False, 0)
         # Werte bleiben bei Fehlern sichtbar, aber erkennbar veraltet
         rows.set_opacity(0.55 if account.is_stale() else 1.0)
         box.pack_start(rows, False, False, 0)
 
         if account.error:
-            error = _label(account.error, "hint")
-            error.set_line_wrap(True)
-            error.set_max_width_chars(44)
-            box.pack_start(error, False, False, 0)
+            box.pack_start(_label(account.error, "hint", width=44), False, False, 0)
 
         self.sections_box.pack_start(box, False, False, 0)
         self.sections.append({"account": account, "badge": badge, "resets": resets})
@@ -999,14 +956,12 @@ class LimitsApp:
             if account is self.shown:
                 badge.set_text("● im Tray" + (" · aktiv" if account.is_active(now) else ""))
                 badge_ctx.add_class("shown")
-            else:
-                badge_ctx.remove_class("shown")
-                if account.is_active(now):
-                    badge.set_text("aktiv")
-                elif account.activity:
-                    badge.set_text(f"genutzt vor {_duration(now - account.activity)}")
-                else:
-                    badge.set_text("")
+                continue
+            badge_ctx.remove_class("shown")
+            badge.set_text(
+                "aktiv" if account.is_active(now)
+                else f"genutzt vor {_duration(now - account.activity)}" if account.activity else ""
+            )
         self.footer.set_text(footer_text(self.accounts, now))
 
     # --- Verhalten ------------------------------------------------------
@@ -1081,24 +1036,10 @@ class LimitsApp:
     def _on_draw(self, widget, cr):
         """Abgerundeter Hintergrund (Fenster ist app-paintable für die Ecken)."""
         alloc = widget.get_allocation()
-        w, h, r = alloc.width, alloc.height, 12.0
-        cr.new_sub_path()
-        cr.arc(w - r, r, r, -math.pi / 2, 0)
-        cr.arc(w - r, h - r, r, 0, math.pi / 2)
-        cr.arc(r, h - r, r, math.pi / 2, math.pi)
-        cr.arc(r, r, r, math.pi, 3 * math.pi / 2)
-        cr.close_path()
-        ctx = widget.get_style_context()
-        ok, bg = ctx.lookup_color("theme_bg_color")
-        if not ok:
-            bg = Gdk.RGBA()
-            bg.parse("#1f1f22")
-        Gdk.cairo_set_source_rgba(cr, bg)
+        _rounded_path(cr, alloc.width, alloc.height, 12.0)
+        Gdk.cairo_set_source_rgba(cr, _lookup_color(widget, "theme_bg_color", "#1f1f22"))
         cr.fill_preserve()
-        ok, border = ctx.lookup_color("theme_fg_color")
-        if not ok:
-            border = Gdk.RGBA()
-            border.parse("#ffffff")
+        border = _lookup_color(widget, "theme_fg_color", "#ffffff")
         border.alpha = 0.16  # passt zu hellen und dunklen Themes
         Gdk.cairo_set_source_rgba(cr, border)
         cr.set_line_width(1)
@@ -1186,12 +1127,10 @@ def _cli_print(accounts: list[Account]) -> int:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="claude-limits-tray", description="Zeigt die Limits der Claude- und Codex-Abos im Tray."
-    )
+        prog="claude-limits-tray", description="Zeigt die Limits der Claude- und Codex-Abos im Tray.")
     parser.add_argument("--demo", action="store_true", help="Beispielwerte, ohne Netzwerk")
-    parser.add_argument(
-        "--print", dest="print_only", action="store_true", help="Werte einmal auf der Konsole ausgeben"
-    )
+    parser.add_argument("--print", dest="print_only", action="store_true",
+                        help="Werte einmal auf der Konsole ausgeben")
     args = parser.parse_args(argv)
     accounts = providers.demo_accounts() if args.demo else providers.discover_accounts()
     if args.print_only:
@@ -1236,12 +1175,9 @@ def main(argv=None):
             register_sni()
 
     bus.add_signal_receiver(
-        on_watcher_owner,
-        signal_name="NameOwnerChanged",
-        dbus_interface="org.freedesktop.DBus",
-        bus_name="org.freedesktop.DBus",
-        path="/org/freedesktop/DBus",
-        arg0=WATCHER_NAME,
+        on_watcher_owner, signal_name="NameOwnerChanged",
+        dbus_interface="org.freedesktop.DBus", bus_name="org.freedesktop.DBus",
+        path="/org/freedesktop/DBus", arg0=WATCHER_NAME,
     )
     register_sni()
 
