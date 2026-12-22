@@ -367,7 +367,6 @@ class StatusNotifierItem(dbus.service.Object):
         tooltip = dbus.Struct(
             ("", pixmaps, dbus.String(title), dbus.String(text)), signature="sa(iiay)ss"
         )
-        empty_pixmaps = dbus.Array([], signature="(iiay)")
         return {
             "Category": dbus.String("ApplicationStatus"),
             "Id": dbus.String(APP_ID),
@@ -377,7 +376,7 @@ class StatusNotifierItem(dbus.service.Object):
             "IconName": dbus.String(""),
             "IconPixmap": pixmaps,
             "OverlayIconName": dbus.String(""),
-            "OverlayIconPixmap": empty_pixmaps,
+            "OverlayIconPixmap": dbus.Array([], signature="(iiay)"),
             "AttentionIconName": dbus.String(""),
             "AttentionIconPixmap": dbus.Array([], signature="(iiay)"),
             "AttentionMovieName": dbus.String(""),
