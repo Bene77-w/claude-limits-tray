@@ -272,15 +272,15 @@ def _last_match(path: Path, regex: re.Pattern, skip=(), limit: int = 16 * TAIL_B
     aus einem einzelnen Block; darum bis `limit` Bytes weiterlesen.
     """
     with open(path, "rb") as fh:
-        end = fh.seek(0, os.SEEK_END)
-        start = end
-        while start > 0 and end - start < limit:
+        size = start = fh.seek(0, os.SEEK_END)
+        while start > 0 and size - start < limit:
             start = max(0, start - TAIL_BYTES)
             fh.seek(start)
-            hits = [m for m in regex.findall(fh.read(end - start)) if m not in skip]
+            # Überlappung, damit ein Treffer an der Blockgrenze nicht verloren geht
+            data = fh.read(TAIL_BYTES + 512)
+            hits = [m for m in regex.findall(data) if m not in skip]
             if hits:
                 return hits[-1]
-            end = start
     return None
 
 
@@ -461,7 +461,7 @@ def _is_claude_answer(message: dict) -> bool:
             and response.get("request_id") == CLAUDE_USAGE_REQUEST["request_id"])
 
 
-_MODEL_RE = re.compile(rb'"model"\s*:\s*"([^"\\]*)"')
+_MODEL_RE = re.compile(rb'"model"\s*:\s*"([^"\\]+)"')
 
 
 class ClaudeAccount(Account):
