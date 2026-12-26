@@ -20,7 +20,7 @@ import subprocess
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -85,12 +85,10 @@ class WeeklySpend:
 
     week_start: float
     updated_at: float
-    usd: dict[str, float] = field(default_factory=lambda: dict.fromkeys(SPEND_PROVIDERS, 0.0))
+    usd: dict[str, float] = field(default_factory=lambda: {name: 0.0 for name in SPEND_PROVIDERS})
     by_source: dict[str, dict[str, float]] = field(default_factory=dict)
-    tokens: dict[str, int] = field(default_factory=lambda: dict.fromkeys(SPEND_PROVIDERS, 0))
-    cache_tokens: dict[str, int] = field(
-        default_factory=lambda: dict.fromkeys(SPEND_PROVIDERS, 0)
-    )
+    tokens: dict[str, int] = field(default_factory=lambda: {name: 0 for name in SPEND_PROVIDERS})
+    cache_tokens: dict[str, int] = field(default_factory=lambda: dict.fromkeys(SPEND_PROVIDERS, 0))
     usd_per_eur: float | None = None
     fx_date: str | None = None
     fx_fetched_at: float | None = None
@@ -112,16 +110,13 @@ class WeeklySpend:
     def total_eur(self) -> float | None:
         return self.eur()
 
-    @staticmethod
-    def _total(values: dict, provider: str | None) -> int:
-        names = SPEND_PROVIDERS if provider is None else (provider,)
-        return sum(values.get(name, 0) for name in names)
-
     def token_total(self, provider: str | None = None) -> int:
-        return self._total(self.tokens, provider)
+        return sum(self.tokens.get(name, 0)
+                   for name in (SPEND_PROVIDERS if provider is None else (provider,)))
 
     def cache_token_total(self, provider: str | None = None) -> int:
-        return self._total(self.cache_tokens, provider)
+        return sum(self.cache_tokens.get(name, 0)
+                   for name in (SPEND_PROVIDERS if provider is None else (provider,)))
 
 
 class AuthError(RuntimeError):
@@ -188,13 +183,6 @@ def _find_optional_client(name: str) -> str | None:
     return shutil.which(name, path=path)
 
 
-def _find_client(name: str) -> str:
-    exe = _find_optional_client(name)
-    if exe is None:
-        raise RuntimeError(f"`{name}` nicht gefunden – ist der Client installiert?")
-    return exe
-
-
 def _client_request(cmd: list[str], messages: list[dict], is_answer, label: str,
                     timeout: float = FETCH_TIMEOUT, env: dict | None = None):
     """Startet einen Client im JSON-Zeilen-Modus, schickt `messages` und liefert
@@ -205,9 +193,12 @@ def _client_request(cmd: list[str], messages: list[dict], is_answer, label: str,
     Fehlern per SIGTERM, zuletzt SIGKILL für seine ganze Prozessgruppe; er
     läuft nie über die Abfrage hinaus.
     """
+    executable = _find_optional_client(cmd[0])
+    if executable is None:
+        raise RuntimeError(f"`{cmd[0]}` nicht gefunden – ist der Client installiert?")
     try:
         proc = subprocess.Popen(
-            [_find_client(cmd[0]), *cmd[1:]],
+            [executable, *cmd[1:]],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             cwd=HOME, env=env, start_new_session=True,
         )
@@ -224,8 +215,8 @@ def _client_request(cmd: list[str], messages: list[dict], is_answer, label: str,
         buffer = b""
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ)
-            while (remaining := deadline - time.monotonic()) > 0:
-                if not sel.select(remaining):
+            while time.monotonic() < deadline:
+                if not sel.select(deadline - time.monotonic()):
                     break
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
@@ -348,11 +339,10 @@ class Account:
 
     def display_limit(self) -> Limit | None:
         """Limit für den Ring: das 5-Stunden-Limit, sonst das nächstlängere."""
-        return next(
-            (limit for limit in self.limits
-             if limit.key == "five_hour" or limit.label == "5-Stunden-Limit"),
-            self.limits[0] if self.limits else None,
-        )
+        for limit in self.limits:
+            if limit.key == "five_hour" or limit.label == "5-Stunden-Limit":
+                return limit
+        return self.limits[0] if self.limits else None
 
     def display_percent(self) -> float | None:
         limit = self.display_limit()
@@ -403,9 +393,8 @@ class Account:
             return True  # Client hat den Token vermutlich erneuert
         if now < self.retry_after:
             return False
-        if self.error or self.retry_after:
-            return True  # Wartezeit nach dem Fehler ist abgelaufen
-        return self.last_update is None or now - self.last_update >= interval
+        return (bool(self.error or self.retry_after) or self.last_update is None
+                or now - self.last_update >= interval)
 
 
 # --- Claude ----------------------------------------------------------------
@@ -429,6 +418,13 @@ CLAUDE_USAGE_REQUEST = {
 }
 
 
+def _percent(value) -> float | None:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_claude_usage(response) -> tuple[list[Limit], str | None]:
     """Antwort auf `get_usage`. `utilization` ist ein Prozentwert
     (0..100, über 100 möglich): 1.0 heißt 1 %."""
@@ -443,13 +439,9 @@ def parse_claude_usage(response) -> tuple[list[Limit], str | None]:
     limits = []
     for key, label in CLAUDE_LIMIT_KEYS:
         entry = data.get(key)
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or (pct := _percent(entry.get("utilization"))) is None:
             continue
-        try:
-            pct = float(entry["utilization"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        limits.append(Limit(key, label, max(0.0, pct), parse_reset(entry.get("resets_at"))))
+        limits.append(Limit(key, label, pct, parse_reset(entry.get("resets_at"))))
     if not limits:
         raise RuntimeError("Antwort enthielt keine Limit-Daten.")
     return limits, _string(response.get("subscription_type"))
@@ -523,15 +515,11 @@ class ClaudeAccount(Account):
 
 
 def _codex_limit(key: str, window, pct_key: str, minutes_key: str, reset_key: str):
-    if not isinstance(window, dict):
-        return None
-    try:
-        pct = float(window[pct_key])
-    except (KeyError, TypeError, ValueError):
+    if not isinstance(window, dict) or (pct := _percent(window.get(pct_key))) is None:
         return None
     minutes = window.get(minutes_key)
     seconds = minutes * 60 if isinstance(minutes, (int, float)) else None
-    return Limit(key, window_label(seconds), max(0.0, pct), parse_reset(window.get(reset_key)))
+    return Limit(key, window_label(seconds), pct, parse_reset(window.get(reset_key)))
 
 
 def _codex_limits(rate: dict, pct_key: str, minutes_key: str, reset_key: str) -> list[Limit]:
@@ -548,10 +536,8 @@ def parse_codex_rate_limits(result) -> tuple[list[Limit], str | None]:
     rate = _dict(data.get("rateLimitsByLimitId")).get("codex")
     if rate is None:
         rate = data.get("rateLimits")
-    if not isinstance(rate, dict) or rate.get("limitId") not in (None, "codex"):
-        raise RuntimeError("Antwort enthielt keine Limit-Daten.")
-    limits = _codex_limits(rate, "usedPercent", "windowDurationMins", "resetsAt")
-    if not limits:
+    if (not isinstance(rate, dict) or rate.get("limitId") not in (None, "codex")
+            or not (limits := _codex_limits(rate, "usedPercent", "windowDurationMins", "resetsAt"))):
         raise RuntimeError("Antwort enthielt keine Limit-Daten.")
     return limits, _string(rate.get("planType"))
 
@@ -567,18 +553,15 @@ CODEX_MESSAGES = [
 
 def parse_codex_rollout(line: bytes):
     """(Zeitpunkt, Limits, Plan) aus einer token_count-Zeile eines Codex-Rollouts."""
-    try:
-        entry = json.loads(line)
-    except ValueError:
+    entry = next(_json_entries((line,)), None)
+    if entry is None:
         return None
     rate = _dict(_dict(entry).get("payload")).get("rate_limits")
     if not isinstance(rate, dict) or rate.get("limit_id") not in (None, "codex"):
         return None
-    ts = parse_reset(entry.get("timestamp"))
-    if ts is None:
+    if (ts := parse_reset(entry.get("timestamp"))) is None:
         return None
-    limits = _codex_limits(rate, "used_percent", "window_minutes", "resets_at")
-    if not limits:
+    if not (limits := _codex_limits(rate, "used_percent", "window_minutes", "resets_at")):
         return None
     return ts.timestamp(), limits, _string(rate.get("plan_type"))
 
@@ -657,15 +640,16 @@ def discover_accounts(home: Path = HOME) -> list[Account]:
     accounts: list[Account] = [ClaudeAccount()]
     used = set()
     for path in sorted(home.glob(".codex*")):
-        # ~/.codex = A, ~/.codex-b = B; Backups wie .codex-old zählen nicht
-        match = re.fullmatch(r"\.codex(?:-(.))?", path.name)
-        if (not match or (match.group(1) and not match.group(1).isalpha())
-                or not (path.is_dir() and (path / "auth.json").is_file())):
+        if path.name == ".codex":
+            profile = "A"
+        elif path.name.startswith(".codex-") and len(path.name) == 8 and path.name[-1].isalpha():
+            profile = path.name[-1].upper()  # ~/.codex-b = B; Backups wie .codex-old zählen nicht
+        else:
             continue
-        profile = (match.group(1) or "A").upper()
-        if profile not in used:
-            used.add(profile)
-            accounts.append(CodexAccount(path, profile))
+        if profile in used or not (path.is_dir() and (path / "auth.json").is_file()):
+            continue
+        used.add(profile)
+        accounts.append(CodexAccount(path, profile))
     return accounts
 
 
@@ -727,10 +711,6 @@ def _string(value) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _provider_map(values: dict, cast) -> dict:
-    return {name: cast(values.get(name, 0)) for name in SPEND_PROVIDERS}
-
-
 def _load_json(path: Path):
     try:
         data = json.loads(path.read_text())
@@ -790,10 +770,11 @@ def parse_ecb_usd_rate(xml_data) -> tuple[str, float]:
     except ET.ParseError as exc:
         raise ValueError("ECB-Kurs nicht lesbar.") from exc
     for cube in root.iter():
-        if not cube.tag.endswith("Cube") or not (date := cube.attrib.get("time")):
+        date = cube.attrib.get("time")
+        if not date or not cube.tag.endswith("Cube"):
             continue
         for child in cube:
-            if not child.tag.endswith("Cube") or child.attrib.get("currency") != "USD":
+            if not (child.tag.endswith("Cube") and child.attrib.get("currency") == "USD"):
                 continue
             try:
                 rate = float(child.attrib["rate"])
@@ -821,8 +802,7 @@ def _resolve_fx(now: float, previous: dict | None, fetcher=None) -> dict:
     """
     previous = _dict(previous)
     rate = _number(previous.get("usd_per_eur"))
-    if not rate or rate <= 0:
-        rate = None
+    rate = rate if rate and rate > 0 else None
     fx = {
         "date": _string(previous.get("date")),
         "usd_per_eur": rate,
@@ -853,40 +833,29 @@ def _resolve_fx(now: float, previous: dict | None, fetcher=None) -> dict:
 # --- Modellpreise -----------------------------------------------------------
 
 
-def _price_from_cost(cost) -> dict | None:
-    if not isinstance(cost, dict):
-        return None
-    price = {}
-    for key in ("input", "output", "cache_read", "cache_write"):
-        value = _number(cost.get(key))
-        if value is not None and value >= 0:
-            price[key] = value
-    return price if "input" in price and "output" in price else None
-
-
 def load_price_catalog(path: Path | None = None) -> dict[str, dict[str, dict]]:
     """Preise (USD je Million Tokens) aus dem lokalen OpenCode-Modellcache."""
     prices = {
         provider: {model: dict(cost) for model, cost in models.items()}
         for provider, models in DEFAULT_PRICES.items()
     }
-    data = _load_json(PRICE_CACHE if path is None else Path(path))
-    if data is None:
-        return prices
+    data = _load_json(PRICE_CACHE if path is None else Path(path)) or {}
     for provider_id, provider_data in data.items():
         models = _dict(_dict(provider_data).get("models"))
         if not models:
             continue
-        provider_key = str(provider_id).strip().lower()
-        if "openrouter" in provider_key:
-            provider_key = OPENROUTER
-        elif "deepseek" in provider_key:
-            provider_key = DEEPSEEK
+        key = str(provider_id).strip().lower()
+        provider_key = OPENROUTER if "openrouter" in key else DEEPSEEK if "deepseek" in key else key
         target = prices.setdefault(provider_key, {})
         for model_id, model_data in models.items():
-            cost = _price_from_cost(model_data.get("cost") if isinstance(model_data, dict) else None)
-            if cost:
-                target[str(model_id)] = cost
+            cost = _dict(_dict(model_data).get("cost"))
+            price = {
+                key: value
+                for key in ("input", "output", "cache_read", "cache_write")
+                if (value := _number(cost.get(key))) is not None and value >= 0
+            }
+            if "input" in price and "output" in price:
+                target[str(model_id)] = price
     return prices
 
 
@@ -902,12 +871,11 @@ def usage_cost_usd(usage, price: dict) -> float:
     """
     input_rate = price.get("input", 0.0)
     output_rate = price.get("output", 0.0)
-    cache_read_rate = price.get("cache_read", input_rate)
-    cache_write_rate = price.get("cache_write", input_rate)
     inp, outp, cache_read, cache_write = usage
     return (
         inp * input_rate + outp * output_rate
-        + cache_read * cache_read_rate + cache_write * cache_write_rate
+        + cache_read * price.get("cache_read", input_rate)
+        + cache_write * price.get("cache_write", input_rate)
     ) / 1_000_000
 
 
@@ -921,11 +889,7 @@ def load_opencode_provider_map(path: Path | None = None) -> dict[str, str]:
     eigene OpenRouter-/DeepSeek-Provider zu erkennen; andere Felder
     (insbesondere API-Keys) werden weder gespeichert noch verwendet.
     """
-    mapping = {
-        "deepseek": DEEPSEEK,
-        "openrouter": OPENROUTER,
-        "opencode": OPENCODE,  # OpenCode Zen
-    }
+    mapping = {"deepseek": DEEPSEEK, "openrouter": OPENROUTER, "opencode": OPENCODE}  # Zen
     data = _load_json(OPENCODE_CONFIG if path is None else Path(path)) or {}
     for section in ("providers", "provider"):
         for provider_id, config in _dict(data.get(section)).items():
@@ -959,11 +923,8 @@ def _run_opencode_stats(now: float, env: dict | None = None):
         raise RuntimeError(f"opencode stats ließ sich nicht starten: {type(exc).__name__}") from None
     if proc.returncode != 0:
         raise RuntimeError(f"opencode stats fehlgeschlagen (Exit {proc.returncode}).")
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
+    data = next(_json_entries((proc.stdout,)), None)
+    if data is None:
         raise RuntimeError("opencode stats lieferte keine gültige Antwort.")
     return data
 
@@ -976,9 +937,9 @@ def parse_opencode_usage(data, provider_map: dict[str, str] | None = None):
     und Cache-Tokens (Lesen + Schreiben) je Anbieter. Unbekannte Provider-IDs
     werden nicht zugeordnet.
     """
-    costs = dict.fromkeys(SPEND_PROVIDERS, 0.0)
-    tokens = dict.fromkeys(SPEND_PROVIDERS, 0)
-    cache_tokens = dict.fromkeys(SPEND_PROVIDERS, 0)
+    costs = {name: 0.0 for name in SPEND_PROVIDERS}
+    tokens = {name: 0 for name in SPEND_PROVIDERS}
+    cache_tokens = {name: 0 for name in SPEND_PROVIDERS}
     unpriced: list[str] = []
     if not isinstance(data, dict):
         raise ValueError("opencode stats lieferte keine gültige Antwort.")
@@ -986,9 +947,8 @@ def parse_opencode_usage(data, provider_map: dict[str, str] | None = None):
     if not isinstance(models, list):
         raise ValueError("opencode stats lieferte keine Modelldaten.")
     mapping = load_opencode_provider_map() if provider_map is None else provider_map
-    for raw_entry in models:
-        entry = _dict(raw_entry)
-        model = _dict(entry.get("model"))
+    for entry in models:
+        model = _dict(_dict(entry).get("model"))
         provider_id = model.get("providerID")
         if not isinstance(provider_id, str):
             continue
@@ -1011,14 +971,9 @@ def parse_opencode_usage(data, provider_map: dict[str, str] | None = None):
 # --- Claude-Projekte (claude-dsh) -------------------------------------------
 
 
-def _token_count(value) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0
-    return max(0, int(value))
-
-
 def _usage_tuple(usage: dict, keys) -> tuple[int, ...]:
-    return tuple(_token_count(usage.get(key)) for key in keys)
+    return tuple(max(0, int(n)) if (n := _number(usage.get(key))) is not None else 0
+                 for key in keys)
 
 
 def _json_entries(lines, marker: bytes | None = None):
@@ -1045,11 +1000,7 @@ def _claude_provider(model: str) -> str | None:
     name = model.strip().lower()
     if not name or name.startswith("claude") or name == "<synthetic>":
         return None
-    if "/" in name:
-        return OPENROUTER
-    if "deepseek" in name:
-        return DEEPSEEK
-    return None
+    return OPENROUTER if "/" in name else DEEPSEEK if "deepseek" in name else None
 
 
 def _has_spend_model(data: bytes) -> bool:
@@ -1064,8 +1015,7 @@ def _has_spend_model(data: bytes) -> bool:
 def _parse_claude_tokens(data: bytes, week_start: float, week_end: float) -> dict:
     if not _has_spend_model(data):
         return {}
-    seen = set()
-    result = {}
+    records = {}
     for entry in _json_entries(data.splitlines()):
         if entry.get("type") != "assistant":
             continue
@@ -1077,20 +1027,21 @@ def _parse_claude_tokens(data: bytes, week_start: float, week_end: float) -> dic
         provider = _claude_provider(model)
         if provider is None:
             continue
-        timestamp = parse_reset(entry.get("timestamp"))
-        if timestamp is None:
+        if (timestamp := parse_reset(entry.get("timestamp"))) is None:
             continue
         key = message.get("id") or entry.get("uuid")
         if not isinstance(key, str) or not key:
             key = f"{timestamp.timestamp()}:{model}"
-        if key in seen:
+        if key in records:
             continue  # pro Antwort schreibt Claude Code mehrere Blöcke mit derselben usage
-        seen.add(key)
-        if week_start <= timestamp.timestamp() < week_end:
-            tokens = _usage_tuple(usage, (
-                "input_tokens", "output_tokens", "cache_read_input_tokens",
-                "cache_creation_input_tokens"))
-            _add_tokens(result, (provider, model.strip()), tokens)
+        tokens = _usage_tuple(usage, (
+            "input_tokens", "output_tokens", "cache_read_input_tokens",
+            "cache_creation_input_tokens"))
+        records[key] = (timestamp.timestamp(), provider, model.strip(), tokens)
+    result = {}
+    for timestamp, provider, model, tokens in records.values():
+        if week_start <= timestamp < week_end:
+            _add_tokens(result, (provider, model), tokens)
     return result
 
 
@@ -1113,8 +1064,6 @@ def _scan_tokens(kind: str, paths, week_start: float, week_end: float, parse, re
         try:
             data = read(path)
         except Exception as exc:  # noqa: BLE001 - Lesefehler einzelner Dateien überspringen
-            if errors is None and not isinstance(exc, OSError):
-                raise
             if errors is not None:
                 errors.append(_short_text(exc))
             continue
@@ -1128,8 +1077,10 @@ def _scan_tokens(kind: str, paths, week_start: float, week_end: float, parse, re
 def scan_claude_tokens(projects: Path, week_start: float, week_end: float,
                        cache: dict | None = None) -> dict:
     projects = Path(projects)
+    if not projects.is_dir():
+        return {}
     try:
-        paths = sorted(projects.rglob("*.jsonl")) if projects.is_dir() else []
+        paths = sorted(projects.rglob("*.jsonl"))
     except OSError:
         return {}
     return _scan_tokens("claude", paths, week_start, week_end, _parse_claude_tokens,
@@ -1145,9 +1096,7 @@ def _dsh_provider(provider: str, model: str = "") -> str | None:
         return OPENROUTER
     if "deepseek" in name:
         return DEEPSEEK
-    if "/" in model:  # eigene OpenRouter-Provider (z. B. favoriten) nutzen Vendor/Modell-IDs
-        return OPENROUTER
-    return None
+    return OPENROUTER if "/" in model else None
 
 
 _DSH_LOG_RE = re.compile(r"^session(?:\.v([1-9][0-9]*))?\.jsonl(\.zstd)?$")
@@ -1175,10 +1124,7 @@ def _select_dsh_logs(sessions: Path) -> list[Path]:
             for path in files
             if (match := _DSH_LOG_RE.match(path.name))
         ]
-        if ranked:
-            selected.append(max(ranked)[2])
-        else:
-            selected.extend(files)  # ungewöhnliche Dateinamen (z. B. Test-Fixtures)
+        selected += [max(ranked)[2]] if ranked else files
     return sorted(selected)
 
 
@@ -1187,29 +1133,24 @@ def parse_dsh_tokens(data: bytes, week_start: float, week_end: float) -> dict:
     lines = data.splitlines()
     cut = -1
     for index, line in enumerate(lines):
-        if b"session/end-seed" not in line:
-            continue
-        for event in _json_entries((line,)):
+        if b"session/end-seed" in line:
+            event = next(_json_entries((line,)), {})
             if (event.get("type") == "session/end-seed"
                     and _dict(event.get("data")).get("inherited") is True):
                 cut = index  # letzter Marker begrenzt den geerbten Fork-Prefix
     for event in _json_entries(lines[cut + 1:], b"assistant/message"):
-        if event.get("type") != "assistant/message":
-            continue
-        if (time_value := _number(event.get("time"))) is None:
-            continue
-        timestamp = _epoch_seconds(time_value)
-        if not (week_start <= timestamp < week_end):
+        time_value = _number(event.get("time"))
+        if (event.get("type") != "assistant/message" or time_value is None
+                or not (week_start <= _epoch_seconds(time_value) < week_end)):
             continue
         event_data = _dict(event.get("data"))
         source = _dict(_dict(event_data.get("message")).get("source"))
         usage = event_data.get("usage")
         raw_provider = _string(source.get("provider"))
         model = _string(source.get("model"))
-        if raw_provider is None or not model or not isinstance(usage, dict):
-            continue
-        provider = _dsh_provider(raw_provider, model)
-        if provider is None:
+        provider = (_dsh_provider(raw_provider, model)
+                    if raw_provider is not None and model else None)
+        if not isinstance(usage, dict) or provider is None:
             continue
         tokens = _usage_tuple(usage, (
             "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))
@@ -1239,13 +1180,14 @@ def _read_dsh_log(path: Path) -> bytes:
 def scan_dsh_tokens(sessions: Path, week_start: float, week_end: float,
                     cache: dict | None = None, errors: list[str] | None = None) -> dict:
     sessions = Path(sessions)
+    if not sessions.is_dir():
+        return {}
     try:
-        paths = _select_dsh_logs(sessions) if sessions.is_dir() else []
+        paths = _select_dsh_logs(sessions)
     except OSError:
         return {}
-    # dsh: unlesbare Dateien (z. B. fehlendes zstd) auch ohne Fehlerliste überspringen
     return _scan_tokens("dsh", paths, week_start, week_end, parse_dsh_tokens,
-                        _read_dsh_log, cache, [] if errors is None else errors)
+                        _read_dsh_log, cache, errors)
 
 
 # --- Wochenausgaben zusammenführen -----------------------------------------
@@ -1293,9 +1235,9 @@ def fetch_weekly_spend(
     claude_projects = CLAUDE_PROJECTS if claude_projects is None else Path(claude_projects)
     dsh_sessions = DSH_SESSIONS if dsh_sessions is None else Path(dsh_sessions)
     file_cache = {} if file_cache is None else file_cache
-    by_source = {source: dict.fromkeys(SPEND_PROVIDERS, 0.0) for source in SPEND_SOURCES}
-    tokens = dict.fromkeys(SPEND_PROVIDERS, 0)
-    cache_tokens = dict.fromkeys(SPEND_PROVIDERS, 0)
+    by_source = {source: {name: 0.0 for name in SPEND_PROVIDERS} for source in SPEND_SOURCES}
+    tokens = {name: 0 for name in SPEND_PROVIDERS}
+    cache_tokens = {name: 0 for name in SPEND_PROVIDERS}
     errors: dict[str, str] = {}
     unpriced: set[str] = set()
 
@@ -1359,27 +1301,10 @@ def fetch_weekly_spend(
 
 def save_spend(spend: WeeklySpend, path: Path | None = None):
     path = SPEND_CACHE_FILE if path is None else Path(path)
-    payload = {
-        "week_start": spend.week_start,
-        "updated_at": spend.updated_at,
-        "usd": _provider_map(spend.usd, float),
-        "by_source": {
-            source: _provider_map(values, float)
-            for source, values in spend.by_source.items()
-        },
-        "tokens": _provider_map(spend.tokens, int),
-        "cache_tokens": _provider_map(spend.cache_tokens, int),
-        "fx": {
-            "date": spend.fx_date,
-            "usd_per_eur": spend.usd_per_eur,
-            "fetched_at": spend.fx_fetched_at,
-            "attempt_at": spend.fx_attempt_at,
-            "stale": spend.fx_stale,
-            "error": spend.fx_error,
-        },
-        "errors": dict(spend.errors),
-        "unpriced": list(spend.unpriced),
-    }
+    payload = asdict(spend)
+    payload["fx"] = {"usd_per_eur": payload.pop("usd_per_eur")}
+    payload["fx"].update({key: payload.pop(f"fx_{key}")
+                          for key in ("date", "fetched_at", "attempt_at", "stale", "error")})
     _write_json(path, payload)
 
 
@@ -1398,26 +1323,25 @@ def restore_spend(path: Path | None = None, now=None) -> WeeklySpend | None:
         return None
 
     def amounts(raw) -> dict[str, float]:
-        return {name: max(0.0, _number(_dict(raw).get(name)) or 0.0)
-                for name in SPEND_PROVIDERS}
+        raw = _dict(raw)
+        return {name: max(0.0, _number(raw.get(name)) or 0.0) for name in SPEND_PROVIDERS}
 
     def counts(raw) -> dict[str, int]:
         return {name: int(value) for name, value in amounts(raw).items()}
 
-    raw_by_source = _dict(payload.get("by_source"))
-    by_source = {
-        str(source): amounts(values)
-        for source, values in raw_by_source.items() if isinstance(values, dict)
-    }
     fx = _dict(payload.get("fx"))
     rate = _number(fx.get("usd_per_eur")) or 0.0
     errors = _dict(payload.get("errors"))
-    unpriced = payload.get("unpriced") if isinstance(payload.get("unpriced"), list) else []
+    unpriced = payload.get("unpriced")
     return WeeklySpend(
         week_start=week_start,
         updated_at=updated_at,
         usd=amounts(payload.get("usd")),
-        by_source=by_source,
+        by_source={
+            str(source): amounts(values)
+            for source, values in _dict(payload.get("by_source")).items()
+            if isinstance(values, dict)
+        },
         tokens=counts(payload.get("tokens")),
         cache_tokens=counts(payload.get("cache_tokens")),
         usd_per_eur=rate if rate > 0 else None,
@@ -1427,7 +1351,7 @@ def restore_spend(path: Path | None = None, now=None) -> WeeklySpend | None:
         fx_stale=bool(fx.get("stale")),
         fx_error=_string(fx.get("error")),
         errors={str(key): str(value) for key, value in errors.items()},
-        unpriced=[str(item) for item in unpriced],
+        unpriced=[str(item) for item in (unpriced if isinstance(unpriced, list) else [])],
     )
 
 
@@ -1457,16 +1381,17 @@ def demo_spend(now=None) -> WeeklySpend:
 
 
 def save_cache(accounts: list[Account], path: Path = CACHE_FILE):
+    def limit_dict(limit: Limit) -> dict:
+        data = asdict(limit)
+        data["resets_at"] = limit.resets_at.isoformat() if limit.resets_at else None
+        return data
+
     payload = {
         "accounts": {
             a.id: {
                 "ts": a.last_update,
                 "plan": a.plan,
-                "limits": [
-                    {"key": l.key, "label": l.label, "percent": l.percent,
-                     "resets_at": l.resets_at.isoformat() if l.resets_at else None}
-                    for l in a.limits
-                ],
+                "limits": [limit_dict(l) for l in a.limits],
             }
             for a in accounts
             if a.limits
@@ -1478,10 +1403,8 @@ def save_cache(accounts: list[Account], path: Path = CACHE_FILE):
 def restore_cache(accounts: list[Account], path: Path = CACHE_FILE):
     """Zuletzt geladene Werte übernehmen (überlebt Neustarts)."""
     data = _load_json(path)
-    if data is None:
-        return
-    entries = data.get("accounts")
-    if entries is None and "limits" in data:
+    entries = data.get("accounts") if data else None
+    if entries is None and data and "limits" in data:
         entries = {"claude": data}  # Format bis Version 1.1 (nur Claude)
     if not isinstance(entries, dict):
         return

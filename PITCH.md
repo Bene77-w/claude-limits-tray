@@ -70,8 +70,8 @@ gebündelt nach DeepSeek, OpenRouter und OpenCode Zen. Kein Browser, kein Kontex
 
 | Datei | Zeilen | Zweck |
 |---|---:|---|
-| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1192 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
-| `~/Projekte/claude-limits-tray/providers.py` | 1528 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/Tokens/FX/Preise |
+| `~/Projekte/claude-limits-tray/claude_limits_tray.py` | 1191 | Tray-Item, Menü, Fenster, Ausgaben-/Tokenanzeige |
+| `~/Projekte/claude-limits-tray/providers.py` | 1451 | Claude/Codex-Abruf, Aktivitätserkennung, Auswahl, Cache, Wochenausgaben/Tokens/FX/Preise |
 | `~/Projekte/claude-limits-tray/tests/` | — | Unit-Tests (Abruf über Fake-Clients, Fehlerpfade, Auswahl, Icon, Timer-Takt) |
 | `~/Projekte/claude-limits-tray/README.md` | — | Installation, Bedienung, Datenquelle, Fehlerfälle |
 | `~/Projekte/claude-limits-tray/usage-tray` | — | Befehl `start`/`stop`/`status` (findet die Instanz über D-Bus) |

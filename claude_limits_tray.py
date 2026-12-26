@@ -84,21 +84,14 @@ PROVIDER_DISPLAY = {
 
 
 def _level(percent: float) -> str:
-    if percent >= 90:
-        return "crit"
-    if percent >= 70:
-        return "hot"
-    return "ok"
+    return "crit" if percent >= 90 else "hot" if percent >= 70 else "ok"
 
 
 def _duration(seconds: float) -> str:
     s = max(0, int(seconds))
-    if s < 60:
-        return f"{s} s"
-    if s < 3600:
-        return f"{s // 60} Min"
-    if s < 86400:
-        return f"{s // 3600} Std"
+    for limit, unit, scale in ((60, "s", 1), (3600, "Min", 60), (86400, "Std", 3600)):
+        if s < limit:
+            return f"{s // scale} {unit}"
     return f"{s // 86400} T"
 
 
@@ -109,8 +102,7 @@ def _countdown(dt: datetime | None) -> str:
     if secs <= 0:
         return "jetzt"
     days, rest = divmod(secs, 86400)
-    hours, rest = divmod(rest, 3600)
-    minutes = rest // 60
+    hours, minutes = divmod(rest // 60, 60)
     if days:
         return f"{days} T {hours} Std"
     if hours:
@@ -119,15 +111,12 @@ def _countdown(dt: datetime | None) -> str:
 
 
 def _local_time(dt: datetime | None) -> str:
-    if not dt:
-        return ""
-    return dt.astimezone().strftime("%d.%m. %H:%M")
+    return dt.astimezone().strftime("%d.%m. %H:%M") if dt else ""
 
 
 def _reset_text(limit: Limit) -> str:
-    if not limit.resets_at:
-        return "Reset-Zeitpunkt unbekannt"
-    return f"Wird zurückgesetzt in {_countdown(limit.resets_at)}"
+    return (f"Wird zurückgesetzt in {_countdown(limit.resets_at)}"
+            if limit.resets_at else "Reset-Zeitpunkt unbekannt")
 
 
 def _font(px: int):
@@ -200,11 +189,14 @@ def account_summary(account: Account) -> str:
     return f"{account.title}: {values}{' (veraltet)' if account.error else ''}"
 
 
+def _german_number(value: float) -> str:
+    return f"{value:,.2f}".replace(",", "\0").replace(".", ",").replace("\0", ".")
+
+
 def _money(value: float, unit: str) -> str:
     if 0 < value < 0.005:
         return f"< 0,01 {unit}"
-    number = f"{value:,.2f}".replace(",", "\0").replace(".", ",").replace("\0", ".")
-    return f"{number} {unit}"
+    return f"{_german_number(value)} {unit}"
 
 
 def spend_amount_text(spend: WeeklySpend, provider: str | None = None) -> str:
@@ -265,11 +257,11 @@ def spend_summary(spend: WeeklySpend | None, extra_error: str | None = None) -> 
         if extra_error:
             return f"Wochenausgabe: Fehler: {extra_error}"
         return "Wochenausgabe: lädt …"
-    flags = [label for bad, label in (
-        (spend.errors or spend.unpriced or extra_error, "unvollständig"),
-        (spend.fx_stale, "Kurs veraltet"),
-        (not spend.usd_per_eur, "ECB-Kurs fehlt"),
-    ) if bad]
+    flags = ["unvollständig"] if spend.errors or spend.unpriced or extra_error else []
+    if spend.fx_stale:
+        flags.append("Kurs veraltet")
+    if not spend.usd_per_eur:
+        flags.append("ECB-Kurs fehlt")
     suffix = f" ({', '.join(flags)})" if flags else ""
     return f"Wochenausgabe: {spend_amount_text(spend)}{suffix}"
 
@@ -307,9 +299,19 @@ def token_bar_fractions(spend: WeeklySpend | None) -> dict[str, float]:
     })
 
 
-def overall_status_text(accounts: list[Account], now: float) -> str:
-    """Eine gemeinsame Aktualisierungsanzeige für alle Abos."""
-    if any(account.refreshing for account in accounts):
+def spend_status_text(spend: WeeklySpend | None, refreshing: bool, now: float) -> str:
+    """Statuszeile des Bereichs „Andere“."""
+    if refreshing:
+        return "lädt …"
+    if spend is None:
+        return ""
+    return f"Aktualisiert vor {_duration(max(0.0, now - spend.updated_at))}"
+
+
+def overall_status_text(accounts: list[Account], now: float,
+                        spend_refreshing: bool = False) -> str:
+    """Eine gemeinsame Aktualisierungsanzeige für alle Abos und Ausgaben."""
+    if spend_refreshing or any(account.refreshing for account in accounts):
         return "Aktualisiere …"
     parts = []
     updates = [account.last_update for account in accounts if account.last_update]
@@ -323,8 +325,9 @@ def overall_status_text(accounts: list[Account], now: float) -> str:
     return " · ".join(parts)
 
 
-def footer_text(accounts: list[Account], now: float) -> str:
-    status = overall_status_text(accounts, now)
+def footer_text(accounts: list[Account], now: float,
+                spend_refreshing: bool = False) -> str:
+    status = overall_status_text(accounts, now, spend_refreshing)
     auto = f"Automatisch alle {UI_REFRESH_SECONDS} s"
     return f"{status} · {auto}" if status else auto
 
@@ -431,7 +434,7 @@ MENU_ITEMS = {
     4: {"label": "Beenden"},
 }
 MENU_CHILDREN = {0: [1, 2, 3, 4]}
-MENU_ACTIONS = {1: "open", 2: "refresh", 4: "quit"}
+MENU_ACTIONS = {1: "open_window", 2: "force_refresh", 4: "quit"}
 
 
 def menu_item_props(item_id: int, names=()) -> dbus.Dictionary:
@@ -501,15 +504,8 @@ class Menu(dbus.service.Object):
 
     @dbus.service.method(MENU_IFACE, in_signature="isvu", out_signature="")
     def Event(self, item_id, event_id, data, timestamp):
-        if event_id != "clicked":
-            return
-        action = MENU_ACTIONS.get(int(item_id))
-        if action == "open":
-            self.app.open_window()
-        elif action == "refresh":
-            self.app.force_refresh()
-        elif action == "quit":
-            self.app.quit()
+        if event_id == "clicked" and (action := MENU_ACTIONS.get(int(item_id))):
+            getattr(self.app, action)()
 
     @dbus.service.method(MENU_IFACE, in_signature="a(isvu)", out_signature="ai")
     def EventGroup(self, events):
@@ -547,7 +543,11 @@ class Menu(dbus.service.Object):
 # ----------------------------------------------------------------------- App
 
 CSS = """
-window.limits-card { background-color: @theme_bg_color; border-radius: 12px; border: 1px solid alpha(@theme_fg_color, 0.18); }
+window.limits-card {
+  background-color: @theme_bg_color;
+  border-radius: 12px;
+  border: 1px solid alpha(@theme_fg_color, 0.18);
+}
 .limits-title { font-weight: bold; font-size: 1.02em; }
 .account-title { font-weight: bold; }
 .account-badge { opacity: 0.65; font-size: 0.85em; }
@@ -558,7 +558,8 @@ window.limits-card { background-color: @theme_bg_color; border-radius: 12px; bor
 .spend-legend { font-size: 0.85em; opacity: 0.85; }
 .footer { opacity: 0.6; font-size: 0.8em; }
 .hint { opacity: 0.75; font-size: 0.85em; }
-progressbar trough, progressbar progress { min-height: 8px; border-radius: 4px; }
+progressbar trough { min-height: 8px; border-radius: 4px; }
+progressbar progress { min-height: 8px; border-radius: 4px; }
 """ + "".join(
     f"progressbar.{name} progress {{ background-color: #{r:02x}{g:02x}{b:02x}; }}\n"
     for name, (r, g, b) in LEVEL_RGB.items()
@@ -657,17 +658,11 @@ class LimitsApp:
         if not demo:
             providers.restore_cache(accounts)
         self.shown: Account | None = None
-        self.spend: WeeklySpend | None = (
-            providers.demo_spend() if demo else providers.restore_spend()
-        )
-        self._spend_refreshing = False
+        self.spend: WeeklySpend | None = providers.demo_spend() if demo else providers.restore_spend()
+        self._spend_refreshing = self._ever_active = False
         self._spend_error: str | None = None
-        self._spend_retry_after = 0.0
+        self._spend_retry_after = self._last_scan = self._icon_at = self._focus_in_at = 0.0
         self._spend_file_cache: dict = {}
-        self._last_scan = 0.0
-        self._icon_at = 0.0
-        self._ever_active = False
-        self._focus_in_at = 0.0
         self._win_size = (360, 300)
         self.sections: list[dict] = []
 
@@ -724,6 +719,7 @@ class LimitsApp:
             self._spend_error = None
             self._render_spend()
         self._spend_refreshing = True
+        self._tick()
         self._run_async(
             lambda: providers.fetch_weekly_spend(file_cache=self._spend_file_cache),
             self._apply_spend,
@@ -750,11 +746,17 @@ class LimitsApp:
 
     def _render_spend(self):
         box = self.spend_box
-        for child in box.get_children():
-            box.remove(child)
+        for child in box.get_children(): box.remove(child)
         spend = self.spend
         block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        block.pack_start(_label("Andere", "account-title"), False, False, 0)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        head.pack_start(_label("Andere", "account-title"), True, True, 0)
+        self._spend_badge = _label(
+            spend_status_text(spend, self._spend_refreshing, time.time()),
+            "account-badge", 1.0,
+        )
+        head.pack_end(self._spend_badge, False, False, 0)
+        block.pack_start(head, False, False, 0)
         loading = "—" if self._spend_error else "lädt …"
         spend_group = _bar_group(
             "Wochenausgabe", spend_amount_text(spend) if spend is not None else loading,
@@ -770,21 +772,18 @@ class LimitsApp:
         for provider in providers.SPEND_PROVIDERS:
             r, g, b = SPEND_RGB[provider]
             item = _label(css="spend-legend")
-            item.set_markup(
-                f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span> '
-                f"{GLib.markup_escape_text(PROVIDER_DISPLAY[provider])}"
-            )
+            item.set_markup(f'<span foreground="#{r:02x}{g:02x}{b:02x}">●</span> '
+                            f"{GLib.markup_escape_text(PROVIDER_DISPLAY[provider])}")
             legend.pack_start(item, False, False, 0)
 
         block.pack_start(spend_group, False, False, 0)
         block.pack_start(token_group, False, False, 0)
         block.pack_start(legend, False, False, 0)
         box.pack_start(block, False, False, 0)
-        details = []
-        if spend is not None:
-            details.extend(f"{source}: {message}" for source, message in spend.errors.items())
-            if spend.unpriced:
-                details.append("ohne Preis: " + ", ".join(spend.unpriced))
+        details = ([f"{source}: {message}" for source, message in spend.errors.items()]
+                   if spend is not None else [])
+        if spend is not None and spend.unpriced:
+            details.append("ohne Preis: " + ", ".join(spend.unpriced))
         if self._spend_error:
             details.append(self._spend_error)
         if details:
@@ -932,8 +931,7 @@ class LimitsApp:
         self.sections.append({"account": account, "badge": badge, "resets": resets})
 
     def render(self):
-        for child in self.sections_box.get_children():
-            self.sections_box.remove(child)
+        for child in self.sections_box.get_children(): self.sections_box.remove(child)
         self.sections = []
         for account in self.accounts:
             self._add_section(account)
@@ -954,15 +952,15 @@ class LimitsApp:
             badge = section["badge"]
             badge_ctx = badge.get_style_context()
             if account is self.shown:
-                badge.set_text("● im Tray" + (" · aktiv" if account.is_active(now) else ""))
+                status = "● im Tray" + (" · aktiv" if account.is_active(now) else "")
                 badge_ctx.add_class("shown")
-                continue
-            badge_ctx.remove_class("shown")
-            badge.set_text(
-                "aktiv" if account.is_active(now)
-                else f"genutzt vor {_duration(now - account.activity)}" if account.activity else ""
-            )
-        self.footer.set_text(footer_text(self.accounts, now))
+            else:
+                badge_ctx.remove_class("shown")
+                status = ("aktiv" if account.is_active(now) else
+                          f"genutzt vor {_duration(now - account.activity)}" if account.activity else "")
+            badge.set_text(status)
+        self._spend_badge.set_text(spend_status_text(self.spend, self._spend_refreshing, now))
+        self.footer.set_text(footer_text(self.accounts, now, self._spend_refreshing))
 
     # --- Verhalten ------------------------------------------------------
     def _fit(self, place=True):
@@ -1127,7 +1125,8 @@ def _cli_print(accounts: list[Account]) -> int:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="claude-limits-tray", description="Zeigt die Limits der Claude- und Codex-Abos im Tray.")
+        prog="claude-limits-tray", description="Zeigt die Limits der Claude- und Codex-Abos im Tray."
+    )
     parser.add_argument("--demo", action="store_true", help="Beispielwerte, ohne Netzwerk")
     parser.add_argument("--print", dest="print_only", action="store_true",
                         help="Werte einmal auf der Konsole ausgeben")

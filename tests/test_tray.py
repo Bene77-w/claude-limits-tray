@@ -9,6 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import claude_limits_tray as clt  # noqa: E402
 import providers as p  # noqa: E402
 
+ZERO_USD = {name: 0.0 for name in p.SPEND_PROVIDERS}
+ZERO_TOKENS = {name: 0 for name in p.SPEND_PROVIDERS}
+
 
 class PresentationTest(unittest.TestCase):
     def test_levels_and_duration(self):
@@ -91,25 +94,17 @@ class PresentationTest(unittest.TestCase):
         self.assertAlmostEqual(fractions[p.DEEPSEEK], 0.75)
         self.assertAlmostEqual(fractions[p.OPENROUTER], 0.25)
         self.assertAlmostEqual(fractions[p.OPENCODE], 0.0)
-        self.assertEqual(clt.spend_bar_fractions(None),
-                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
-        self.assertEqual(clt.spend_bar_fractions(
-            p.WeeklySpend(week_start=0, updated_at=0)),
-            {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
+        self.assertEqual(clt.spend_bar_fractions(None), ZERO_USD)
+        self.assertEqual(clt.spend_bar_fractions(p.WeeklySpend(week_start=0, updated_at=0)), ZERO_USD)
         token_fractions = clt.token_bar_fractions(spend)
         self.assertAlmostEqual(token_fractions[p.DEEPSEEK], 3_400_000 / 39_900_000)
         self.assertAlmostEqual(token_fractions[p.OPENROUTER], 700_000 / 39_900_000)
         self.assertAlmostEqual(token_fractions[p.OPENCODE], 35_800_000 / 39_900_000)
         self.assertAlmostEqual(sum(token_fractions.values()), 1.0)
-        self.assertEqual(clt.token_bar_fractions(None),
-                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
-        self.assertEqual(clt.token_bar_fractions(
-            p.WeeklySpend(week_start=0, updated_at=0)),
-            {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
-        empty = p.WeeklySpend(week_start=0, updated_at=0,
-                              tokens={p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
-        self.assertEqual(clt.token_bar_fractions(empty),
-                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
+        self.assertEqual(clt.token_bar_fractions(None), ZERO_USD)
+        self.assertEqual(clt.token_bar_fractions(p.WeeklySpend(week_start=0, updated_at=0)), ZERO_USD)
+        empty = p.WeeklySpend(week_start=0, updated_at=0, tokens=ZERO_TOKENS)
+        self.assertEqual(clt.token_bar_fractions(empty), ZERO_USD)
         self.assertEqual(clt.spend_summary(spend), "Wochenausgabe: 1,00 €")
         spend.errors = {"OpenCode": "kaputt"}
         self.assertTrue(clt.spend_summary(spend).endswith("(unvollständig)"))
@@ -194,6 +189,30 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(clt.overall_status_text(accounts, now), "Aktualisiere …")
         self.assertEqual(clt.overall_status_text([], now), "")
         self.assertEqual(clt.footer_text([], now), "Automatisch alle 60 s")
+        self.assertEqual(clt.overall_status_text([], now, spend_refreshing=True),
+                         "Aktualisiere …")
+        self.assertEqual(clt.footer_text([], now, spend_refreshing=True),
+                         "Aktualisiere … · Automatisch alle 60 s")
+
+    def test_spend_status_reflects_refresh(self):
+        spend = p.WeeklySpend(week_start=0, updated_at=940.0)
+        self.assertEqual(clt.spend_status_text(spend, True, 1000.0), "lädt …")
+        self.assertEqual(clt.spend_status_text(spend, False, 1000.0),
+                         "Aktualisiert vor 1 Min")
+        self.assertEqual(clt.spend_status_text(None, False, 1000.0), "")
+
+    def test_manual_refresh_shows_spend_loading(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        app = SimpleNamespace(
+            demo=False, _spend_refreshing=False, spend=None, _spend_file_cache={},
+            _tick=mock.Mock(), _run_async=mock.Mock(), _apply_spend=object(),
+        )
+        clt.LimitsApp.refresh_spend(app)
+        self.assertTrue(app._spend_refreshing)
+        app._tick.assert_called_once_with()
+        app._run_async.assert_called_once()
 
 
 class TimerTest(unittest.TestCase):

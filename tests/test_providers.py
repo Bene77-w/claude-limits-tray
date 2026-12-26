@@ -18,6 +18,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import providers as p  # noqa: E402
 
+ZERO_USD = {name: 0.0 for name in p.SPEND_PROVIDERS}
+ZERO_TOKENS = {name: 0 for name in p.SPEND_PROVIDERS}
+
 
 CLAUDE_USAGE = {
     "subscription_type": "pro",
@@ -584,8 +587,8 @@ class SpendMathTest(unittest.TestCase):
         )
         self.assertAlmostEqual(spend.eur(p.DEEPSEEK), 1.0)
         self.assertAlmostEqual(spend.total_eur(), 1.0)
-        self.assertEqual(spend.tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
-        self.assertEqual(spend.cache_tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(spend.tokens, ZERO_TOKENS)
+        self.assertEqual(spend.cache_tokens, ZERO_TOKENS)
         self.assertEqual(spend.token_total(), 0)
         no_rate = p.WeeklySpend(week_start=0.0, updated_at=0.0, usd={p.DEEPSEEK: 2.0})
         self.assertIsNone(no_rate.total_eur())
@@ -814,6 +817,15 @@ class DshTokensTest(TempDirTest):
                                        end.timestamp(), errors=errors)
         self.assertEqual((tokens, errors), ({}, ["zstd fehlt"]))
 
+        with mock.patch.object(p, "_read_zstd", side_effect=RuntimeError("zstd fehlt")):
+            self.assertEqual(p.scan_dsh_tokens(self.dir / "sessions", start.timestamp(),
+                                               end.timestamp()), {})
+
+    def test_provider_precedence(self):
+        self.assertEqual(
+            p._dsh_provider("deepseek-official", "deepseek/deepseek-chat"), p.DEEPSEEK)
+        self.assertEqual(p._dsh_provider("custom", "z-ai/glm-5.3-flash"), p.OPENROUTER)
+
     def test_inherited_seed_prefix_is_ignored(self):
         start, end = p.week_bounds(datetime(2026, 12, 18, 9, 37))
         inside = _epoch_ms(start + timedelta(hours=12))
@@ -960,8 +972,7 @@ class WeeklySpendFetchTest(TempDirTest):
                                               fixture["cache_path"].stat().st_mtime))
         spend = p.fetch_weekly_spend(now_dt, fetcher=lambda *_: ECB_XML, **fixture)
         self.assertIn("OpenCode", spend.errors)
-        self.assertEqual(spend.by_source["OpenCode"],
-                         {p.DEEPSEEK: 0.0, p.OPENROUTER: 0.0, p.OPENCODE: 0.0})
+        self.assertEqual(spend.by_source["OpenCode"], ZERO_USD)
         self.assertIn(f"{p.DEEPSEEK} · deepseek-unbekannt", spend.unpriced)
         self.assertAlmostEqual(spend.usd[p.DEEPSEEK], 0.753)  # andere Quellen zählen weiter
         self.assertEqual(spend.tokens,
@@ -981,9 +992,8 @@ class WeeklySpendFetchTest(TempDirTest):
         spend = p.restore_spend(path, now_dt)
         self.assertIsNotNone(spend)
         self.assertEqual(spend.usd[p.OPENCODE], 0.0)
-        self.assertEqual(spend.tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
-        self.assertEqual(spend.cache_tokens,
-                         {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(spend.tokens, ZERO_TOKENS)
+        self.assertEqual(spend.cache_tokens, ZERO_TOKENS)
 
     def test_restore_ignores_non_finite_and_invalid_cache_numbers(self):
         now_dt = datetime(2026, 12, 18, 10, 0)
@@ -1001,9 +1011,8 @@ class WeeklySpendFetchTest(TempDirTest):
         spend = p.restore_spend(path, now_dt)
         self.assertIsNotNone(spend)
         self.assertEqual(spend.usd, {p.DEEPSEEK: 1.0, p.OPENROUTER: 0.2, p.OPENCODE: 0.0})
-        self.assertEqual(spend.tokens, {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
-        self.assertEqual(spend.cache_tokens,
-                         {p.DEEPSEEK: 0, p.OPENROUTER: 0, p.OPENCODE: 0})
+        self.assertEqual(spend.tokens, ZERO_TOKENS)
+        self.assertEqual(spend.cache_tokens, ZERO_TOKENS)
 
     def test_missing_rate_falls_back_to_usd(self):
         now_dt = datetime(2026, 12, 18, 10, 0)
